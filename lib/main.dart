@@ -61,7 +61,7 @@ import 'updater.dart';
 // so every install was offered its own version as an "update"
 // forever. The release checklist has five version locations;
 // this is one of them.
-const String appVersion = '1.4.10';
+const String appVersion = '1.4.11';
 
 class Settings {
   String ollamaUrl;
@@ -1231,7 +1231,7 @@ class _HomePageState extends State<HomePage>
   @override
   Widget build(BuildContext context) {
     // RepaintBoundary wraps the whole window so Settings > Screenshots
-    // can capture each tab exactly as shown, for the GitHub pictures.
+    // can capture each tab exactly as shown.
     return RepaintBoundary(
       key: _shotKey,
       child: Scaffold(
@@ -1253,7 +1253,7 @@ class _HomePageState extends State<HomePage>
   // ---------------------------------------------------------- Screenshots
   // Settings > Screenshots: capture the Rename tab (in whatever state
   // it is staged) and the whole Settings tab top to bottom, as PNGs
-  // for updating the GitHub pictures. Stable filenames, overwritten
+  // Stable filenames, overwritten
   // each run, in the Downloads folder.
 
   Directory _screenshotDir() {
@@ -2031,7 +2031,7 @@ class _HomePageState extends State<HomePage>
         style: TextStyle(color: Colors.grey),
       ),
       const SizedBox(height: 16),
-      // (g) Screenshots for the GitHub pictures.
+      // (g) Screenshots.
       const Text('Screenshots',
           style: TextStyle(fontWeight: FontWeight.bold)),
       const Text(
