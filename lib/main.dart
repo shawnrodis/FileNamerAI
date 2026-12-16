@@ -1044,6 +1044,69 @@ class _HomePageState extends State<HomePage>
     setState(() => updateChecking = false);
   }
 
+  // Reinstall / patch: download the latest release and install it
+  // over this copy, even when it is the same version — the repair
+  // path for a broken install. A newer release simply updates; an
+  // older one is refused so a reinstall can never downgrade.
+  Future<void> _reinstallPatch() async {
+    setState(() {
+      updateChecking = true;
+      updateStatus = 'Preparing reinstall…';
+      updateTag = null;
+      updateAssetUrl = '';
+      updateAssetName = '';
+      updateAssetSize = 0;
+    });
+    try {
+      final resp = await http.get(
+        Uri.parse('https://api.github.com/repos/shawnrodis/FileNamerAI/releases/latest'),
+        headers: {'User-Agent': 'FileNamerAI', 'Accept': 'application/vnd.github+json'},
+      ).timeout(const Duration(seconds: 15));
+      if (resp.statusCode != 200) {
+        setState(() => updateStatus =
+            'Could not prepare reinstall (HTTP ${resp.statusCode}).');
+      } else {
+        final body = jsonDecode(resp.body) as Map<String, dynamic>;
+        final tag = ((body['tag_name'] as String?) ?? '').replaceAll(RegExp(r'^v'), '');
+        final current = appVersion;
+        if (tag.isEmpty) {
+          setState(() => updateStatus =
+              'Could not prepare reinstall (no releases found).');
+        } else if (updateVersionNewer(current, tag)) {
+          setState(() => updateStatus =
+              'Latest release is v$tag, older than your v$current — reinstall skipped so it cannot downgrade you.');
+        } else {
+          final expected = expectedUpdateAssetName(tag, Platform.isMacOS);
+          final asset =
+              selectUpdateAsset((body['assets'] as List?) ?? [], expected);
+          final assetUrl = asset == null
+              ? ''
+              : (asset['browser_download_url'] as String?) ?? '';
+          final assetSize = asset == null ? 0 : (asset['size'] as int?) ?? 0;
+          if (asset == null || assetUrl.isEmpty) {
+            setState(() => updateStatus =
+                'Reinstall file not found on the releases page.');
+          } else {
+            setState(() {
+              updateAssetUrl = assetUrl;
+              updateAssetName = expected;
+              updateAssetSize = assetSize;
+              updateStatus = updateVersionNewer(tag, current)
+                  ? 'Installing v$tag (you have v$current) — downloading…'
+                  : 'Reinstalling v$tag over this copy — downloading…';
+            });
+            setState(() => updateChecking = false);
+            await _downloadAndInstallUpdate();
+            return;
+          }
+        }
+      }
+    } catch (e) {
+      setState(() => updateStatus = 'Could not prepare reinstall: $e');
+    }
+    setState(() => updateChecking = false);
+  }
+
   Future<void> _downloadAndInstallUpdate() async {
     if (updateAssetUrl.isEmpty || updateAssetName.isEmpty) return;
     setState(() {
@@ -1582,19 +1645,36 @@ class _HomePageState extends State<HomePage>
       const Text('Check for updates',
           style: TextStyle(fontWeight: FontWeight.bold)),
       Text(updateStatus),
-      ElevatedButton(
-        onPressed: updateChecking ? null : _checkUpdates,
-        child: const Text('Check for updates'),
-      ),
+      Row(children: [
+        Expanded(
+          child: ElevatedButton(
+            onPressed: (updateChecking || updateDownloading)
+                ? null
+                : _checkUpdates,
+            child: const Text('Check for updates'),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: ElevatedButton(
+            onPressed: (updateChecking || updateDownloading)
+                ? null
+                : _reinstallPatch,
+            child: const Text('Reinstall / patch'),
+          ),
+        ),
+      ]),
+      const Text(
+          'Reinstall / patch downloads the latest release and installs it over this copy — use it to repair a broken install.'),
       if (updateTag != null) ...[
         const SizedBox(height: 8),
         ElevatedButton(
           onPressed: updateDownloading ? null : _downloadAndInstallUpdate,
           child: const Text('Download & Install'),
         ),
-        if (updateDownloading)
-          Text('Downloading… ${(updateProgress * 100).toStringAsFixed(0)}%'),
       ],
+      if (updateDownloading)
+        Text('Downloading… ${(updateProgress * 100).toStringAsFixed(0)}%'),
       const SizedBox(height: 16),
       // (b) Local AI (Ollama).
       const Text('Local AI (Ollama)',

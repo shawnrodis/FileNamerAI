@@ -78,7 +78,7 @@ Settings mirror the previous version: Ollama connection and models
 download with progress), right-click menu, advanced photo/video naming
 (date order, separator, time on/off, seconds rule, timestamp source,
 collision suffix, prefix/suffix, live preview), Reset to defaults, and
-Check for updates at the top. The app follows your Windows light/dark
+Check for updates and Reinstall / patch at the top (Reinstall / patch downloads the latest release and installs it over the current copy, for repairing a broken install). The app follows your Windows light/dark
 mode automatically.
 
 ## Building (Windows, via GitHub Actions)
