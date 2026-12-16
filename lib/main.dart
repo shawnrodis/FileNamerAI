@@ -1255,6 +1255,32 @@ class _HomePageState extends State<HomePage>
   // each run, in the Downloads folder.
 
   Directory _screenshotDir() {
+    if (Platform.isWindows) {
+      // Resolve the real Downloads known folder: it is often
+      // redirected (OneDrive, another drive), so USERPROFILE\Downloads
+      // can be the wrong place entirely. The shell records the
+      // actual path under User Shell Folders by its folder GUID.
+      try {
+        final r = Process.runSync('reg', [
+          'query',
+          r'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders',
+          '/v',
+          '{374DE290-123F-4565-9164-39C4925E467B}',
+        ]);
+        if (r.exitCode == 0) {
+          final m = RegExp(r'REG_(?:EXPAND_)?SZ\s+(.+)$', multiLine: true)
+              .firstMatch(r.stdout.toString());
+          var path = m?.group(1)?.trim() ?? '';
+          // Expand %VAR% references (REG_EXPAND_SZ values).
+          path = path.replaceAllMapped(RegExp(r'%([^%]+)%'), (mm) {
+            return Platform.environment[mm.group(1)] ?? mm.group(0)!;
+          });
+          if (path.isNotEmpty) return Directory(path);
+        }
+      } catch (_) {
+        // Fall through to the profile default below.
+      }
+    }
     final home =
         Platform.environment[Platform.isWindows ? 'USERPROFILE' : 'HOME'];
     if (home != null && home.isNotEmpty) {
