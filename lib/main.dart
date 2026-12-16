@@ -59,7 +59,7 @@ import 'updater.dart';
 // so every install was offered its own version as an "update"
 // forever. The release checklist has five version locations;
 // this is one of them.
-const String appVersion = '1.4.7';
+const String appVersion = '1.4.8';
 
 class Settings {
   String ollamaUrl;
@@ -383,10 +383,18 @@ String stripTrailingSuffix(String stem) {
 
 // egui coordinate_files(), ported to Dart: when Windows invokes the
 // app once per selected file (despite MultiSelectModel Player), the
-// first process becomes coordinator, waits 900ms collecting drop files
-// from the stragglers, and opens ONE window with all of them.
-// A straggler writes its file path to %TEMP%\\FileNamerAI-batch and
+// first process becomes coordinator, collects drop files from the
+// stragglers, and opens ONE window with all of them.
+// A straggler writes its file path to %TEMP%\FileNamerAI-batch and
 // exits quietly, before any window is created.
+//
+// Collection is quiet-period based, not a fixed window: a fixed
+// 900 ms cap split large selections into several windows (44 files
+// became 37 + 4 + 3) because dozens of Flutter processes starting at
+// once contend, and the tail reached the handoff after the cap
+// expired. The coordinator now collects for at least 900 ms and
+// keeps going until no new file has arrived for 700 ms (10 s hard
+// cap), so the batch closes when arrivals actually stop.
 Future<List<String>> _coordinateFiles(List<String> files) async {
   if (!Platform.isWindows || files.length != 1) return files;
   final dir = Directory(p.join(Directory.systemTemp.path, 'FileNamerAI-batch'));
@@ -404,30 +412,46 @@ Future<List<String>> _coordinateFiles(List<String> files) async {
       return false;
     }
   }
-  bool isCoordinator = false;
-  try {
-    lock.createSync(exclusive: true);
-    isCoordinator = true;
-  } catch (_) {
-    if (fresh(lock)) {
-      try {
-        final tag = p.basename(files[0]).split('').map((c) {
-          return RegExp(r'[A-Za-z0-9]').hasMatch(c) ? c : '_';
-        }).join();
-        File(p.join(dir.path, '${pid}_$tag.txt'))
-            .writeAsStringSync(files[0]);
-      } catch (_) {}
-      exit(0);
-    }
+
+  // Elect a coordinator. If a fresh coordinator already holds the
+  // lock, hand our file over via a drop file and exit — but verify
+  // the handoff: if the coordinator finished (lock gone) without
+  // reading our drop file, take over as coordinator rather than
+  // silently losing the file.
+  var isCoordinator = false;
+  for (var attempt = 0; attempt < 3 && !isCoordinator; attempt++) {
     try {
-      lock.deleteSync();
       lock.createSync(exclusive: true);
       isCoordinator = true;
     } catch (_) {
-      return files;
+      if (!fresh(lock)) {
+        // Stale lock from a crashed coordinator: clear it and retry.
+        try {
+          lock.deleteSync();
+        } catch (_) {}
+        continue;
+      }
+      final tag = p.basename(files[0]).split('').map((c) {
+        return RegExp(r'[A-Za-z0-9]').hasMatch(c) ? c : '_';
+      }).join();
+      final drop = File(p.join(dir.path, '${pid}_$tag.txt'));
+      try {
+        drop.writeAsStringSync(files[0]);
+      } catch (_) {
+        return files; // cannot hand off; open our own window
+      }
+      if (lock.existsSync() || !drop.existsSync()) {
+        exit(0); // coordinator is collecting, or already read our file
+      }
+      // Coordinator finished before reading our drop file: take over.
+      try {
+        drop.deleteSync();
+      } catch (_) {}
     }
   }
   if (!isCoordinator) return files;
+
+  // Clear leftovers from previous sessions.
   try {
     for (final e in dir.listSync()) {
       if (e.path != lock.path &&
@@ -439,9 +463,9 @@ Future<List<String>> _coordinateFiles(List<String> files) async {
       }
     }
   } catch (_) {}
+
   final all = List<String>.from(files);
-  final sw = Stopwatch()..start();
-  while (sw.elapsed < const Duration(milliseconds: 900)) {
+  void drain() {
     try {
       for (final e in dir.listSync()) {
         if (e.path == lock.path || !e.path.endsWith('.txt')) continue;
@@ -460,8 +484,28 @@ Future<List<String>> _coordinateFiles(List<String> files) async {
         } catch (_) {}
       }
     } catch (_) {}
+  }
+
+  final sw = Stopwatch()..start();
+  var lastArrival = Duration.zero;
+  while (true) {
+    final before = all.length;
+    drain();
+    if (all.length > before) lastArrival = sw.elapsed;
+    final elapsed = sw.elapsed;
+    if (elapsed >= const Duration(seconds: 10)) break;
+    if (elapsed >= const Duration(milliseconds: 900) &&
+        elapsed - lastArrival >= const Duration(milliseconds: 700)) {
+      break;
+    }
+    // Keep the lock fresh so late stragglers do not mistake a
+    // long-running collection for a crashed coordinator.
+    try {
+      lock.setLastModifiedSync(DateTime.now());
+    } catch (_) {}
     await Future.delayed(const Duration(milliseconds: 60));
   }
+  drain(); // final sweep for anything dropped in the last poll gap
   try {
     lock.deleteSync();
   } catch (_) {}
@@ -480,10 +524,13 @@ Future<void> main(List<String> args) async {
   var files =
       initial.where((f) => File(f).existsSync()).toList();
   if (Platform.isWindows) {
-    // egui main() did this on every launch: repair a wrong-model verb
-    // (v1.3.0 set the wrong model) so the NEXT multi-select is Player.
-    RustBridge.ensureMultiselect();
+    // Coordinate first so straggler processes hand off their file
+    // and exit before doing any other startup work; the coordinator
+    // (or a solo launch) then repairs a wrong-model verb (v1.3.0 set
+    // the wrong model) so the NEXT multi-select is Player, as egui
+    // main() did on every launch.
     files = await _coordinateFiles(files);
+    RustBridge.ensureMultiselect();
   }
   runApp(FileNamerApp(initialPaths: files));
 }
