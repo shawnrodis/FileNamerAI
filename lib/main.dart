@@ -40,10 +40,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -566,7 +568,8 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends State<HomePage>
+    with SingleTickerProviderStateMixin {
   Settings settings = Settings();
   final List<FileItem> items = [];
   bool processing = false;
@@ -591,10 +594,17 @@ class _HomePageState extends State<HomePage> {
   int lastRenamed = 0;
   int lastFailed = 0;
   bool renameDone = false;
+  late final TabController _tabs;
+  final GlobalKey _shotKey = GlobalKey();
+  final ScrollController _settingsScroll = ScrollController();
+  bool _advancedExpanded = false;
+  bool _capturing = false;
+  String _shotStatus = '';
 
   @override
   void initState() {
     super.initState();
+    _tabs = TabController(length: 2, vsync: this);
     loadSettings().then((s) async {
       if (!mounted) return;
       setState(() {
@@ -1147,23 +1157,158 @@ class _HomePageState extends State<HomePage> {
   }
 
   @override
+  void dispose() {
+    _tabs.dispose();
+    _settingsScroll.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return DefaultTabController(
-      length: 2,
+    // RepaintBoundary wraps the whole window so Settings > Screenshots
+    // can capture each tab exactly as shown, for the GitHub pictures.
+    return RepaintBoundary(
+      key: _shotKey,
       child: Scaffold(
         appBar: AppBar(
           title: const Text('File Namer AI'),
-          bottom: const TabBar(tabs: [
+          bottom: TabBar(controller: _tabs, tabs: const [
             Tab(text: 'Rename'),
             Tab(text: 'Settings'),
           ]),
         ),
-        body: TabBarView(children: [
+        body: TabBarView(controller: _tabs, children: [
           _buildRenameTab(),
           _buildSettingsTab(),
         ]),
       ),
     );
+  }
+
+  // ---------------------------------------------------------- Screenshots
+  // Settings > Screenshots: capture the Rename tab (in whatever state
+  // it is staged) and the whole Settings tab top to bottom, as PNGs
+  // for updating the GitHub pictures. Stable filenames, overwritten
+  // each run, in Pictures/FileNamerAI.
+
+  Directory _screenshotDir() {
+    final home =
+        Platform.environment[Platform.isWindows ? 'USERPROFILE' : 'HOME'];
+    if (home != null && home.isNotEmpty) {
+      return Directory(p.join(home, 'Pictures', 'FileNamerAI'));
+    }
+    return Directory(
+        p.join(Directory.systemTemp.path, 'FileNamerAI-screenshots'));
+  }
+
+  Future<void> _openScreenshotFolder() async {
+    final dir = _screenshotDir();
+    try {
+      await dir.create(recursive: true);
+      await Process.start(
+          Platform.isWindows ? 'explorer.exe' : 'open', [dir.path]);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _shotStatus = 'Could not open folder: $e');
+      }
+    }
+  }
+
+  Future<void> _captureAllTabs() async {
+    if (_capturing) return;
+    setState(() {
+      _capturing = true;
+      _shotStatus = 'Capturing…';
+    });
+    final dir = _screenshotDir();
+    var saved = 0;
+    final originalTab = _tabs.index;
+    final savedOffset =
+        _settingsScroll.hasClients ? _settingsScroll.offset : 0.0;
+    final wasExpanded = _advancedExpanded;
+    try {
+      await dir.create(recursive: true);
+      // Remove stale Settings shots from previous runs so an old
+      // settings-5.png cannot linger after a shorter capture.
+      await for (final e in dir.list()) {
+        if (e is File &&
+            RegExp(r'^settings-\d+\.png$').hasMatch(p.basename(e.path))) {
+          try {
+            await e.delete();
+          } catch (_) {}
+        }
+      }
+
+      Future<void> settle() async {
+        await WidgetsBinding.instance.endOfFrame;
+        await Future.delayed(const Duration(milliseconds: 120));
+        await WidgetsBinding.instance.endOfFrame;
+      }
+
+      Future<void> shot(String name) async {
+        final boundary = _shotKey.currentContext?.findRenderObject()
+            as RenderRepaintBoundary?;
+        if (boundary == null) return;
+        final image = await boundary.toImage(pixelRatio: 2.0);
+        final data = await image.toByteData(format: ui.ImageByteFormat.png);
+        if (data == null) return;
+        await File(p.join(dir.path, name))
+            .writeAsBytes(data.buffer.asUint8List());
+        saved++;
+      }
+
+      // Rename tab, in whatever state it is staged (empty / single /
+      // batch), named for that state so staging each one in turn
+      // builds the full set without overwriting.
+      _tabs.animateTo(0, duration: Duration.zero);
+      await settle();
+      await shot(items.isEmpty
+          ? 'rename-empty.png'
+          : items.length == 1
+              ? 'rename-single.png'
+              : 'rename-batch.png');
+
+      // Settings tab with Advanced expanded, scrolled top to bottom.
+      if (!wasExpanded) setState(() => _advancedExpanded = true);
+      _tabs.animateTo(1, duration: Duration.zero);
+      await settle();
+      if (_settingsScroll.hasClients) {
+        var offset = 0.0;
+        var i = 1;
+        while (true) {
+          final pos = _settingsScroll.position;
+          final max = pos.maxScrollExtent;
+          _settingsScroll.jumpTo(offset.clamp(0.0, max));
+          await settle();
+          await shot('settings-$i.png');
+          i++;
+          if (offset >= max) break;
+          offset += pos.viewportDimension * 0.92;
+          if (offset > max) offset = max;
+        }
+      } else {
+        await shot('settings-1.png');
+      }
+
+      if (mounted) {
+        setState(
+            () => _shotStatus = 'Saved $saved screenshot(s) to ${dir.path}');
+      }
+    } catch (e) {
+      if (mounted) setState(() => _shotStatus = 'Screenshot failed: $e');
+    } finally {
+      // Put the window back the way it was found.
+      if (mounted) {
+        if (!wasExpanded) setState(() => _advancedExpanded = false);
+        _tabs.animateTo(originalTab, duration: Duration.zero);
+        await WidgetsBinding.instance.endOfFrame;
+        if (mounted && originalTab == 1 && _settingsScroll.hasClients) {
+          final max = _settingsScroll.position.maxScrollExtent;
+          _settingsScroll.jumpTo(savedOffset.clamp(0.0, max));
+        }
+        if (mounted) setState(() => _capturing = false);
+      }
+    }
   }
 
   Widget _buildRenameTab() {
@@ -1410,7 +1555,10 @@ class _HomePageState extends State<HomePage> {
         DateTime(2026, 10, 26, 14, 30, 45), settings, true);
     final installed = (String m) =>
         ollamaModels.any((n) => n == m || n.startsWith('$m:'));
-    return ListView(padding: const EdgeInsets.all(16), children: [
+    return ListView(
+        controller: _settingsScroll,
+        padding: const EdgeInsets.all(16),
+        children: [
       // (a) Check for updates at the top, like egui.
       const Text('Check for updates',
           style: TextStyle(fontWeight: FontWeight.bold)),
@@ -1582,6 +1730,11 @@ class _HomePageState extends State<HomePage> {
       const SizedBox(height: 16),
       // (e) Advanced photo/video naming, collapsed like egui.
       ExpansionTile(
+        // Keyed on the expanded flag so the screenshot capture can
+        // force it open (and restore it) deterministically.
+        key: ValueKey('advanced-$_advancedExpanded'),
+        initiallyExpanded: _advancedExpanded,
+        onExpansionChanged: (v) => _advancedExpanded = v,
         title: const Text('Advanced photo/video naming'),
         children: [
           const Text(
@@ -1718,6 +1871,24 @@ class _HomePageState extends State<HomePage> {
         'Notes: Mac build ships as a universal DMG since v1.4.5. Automatic update install is implemented (verified download + delayed installer launch). AI OCR for image-only PDFs now works via the Rust core (Ollama vision model), and file Created time works via Rust. Settings are saved on disk and reloaded on launch.',
         style: TextStyle(color: Colors.grey),
       ),
+      const SizedBox(height: 16),
+      // (g) Screenshots for the GitHub pictures.
+      const Text('Screenshots',
+          style: TextStyle(fontWeight: FontWeight.bold)),
+      const Text(
+          'Capture the Rename tab (as currently staged — empty, single file, or batch) and every part of Settings, scrolled top to bottom with Advanced expanded. Saved as PNGs in your Pictures folder under FileNamerAI, overwriting previous captures.'),
+      Wrap(spacing: 8, children: [
+        ElevatedButton.icon(
+          onPressed: (_capturing || processing) ? null : _captureAllTabs,
+          icon: const Icon(Icons.photo_camera),
+          label: const Text('Capture all tabs'),
+        ),
+        TextButton(
+          onPressed: _openScreenshotFolder,
+          child: const Text('Open folder'),
+        ),
+      ]),
+      if (_shotStatus.isNotEmpty) Text(_shotStatus),
       if (!_settingsLoaded) const Text('Loading saved settings…'),
     ]);
   }
