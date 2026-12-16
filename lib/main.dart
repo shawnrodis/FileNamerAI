@@ -61,7 +61,7 @@ import 'updater.dart';
 // so every install was offered its own version as an "update"
 // forever. The release checklist has five version locations;
 // this is one of them.
-const String appVersion = '1.4.9';
+const String appVersion = '1.4.10';
 
 class Settings {
   String ollamaUrl;
@@ -600,6 +600,7 @@ class _HomePageState extends State<HomePage>
   bool _advancedExpanded = false;
   bool _capturing = false;
   String _shotStatus = '';
+  bool _updateBannerDismissed = false;
 
   @override
   void initState() {
@@ -1029,6 +1030,7 @@ class _HomePageState extends State<HomePage>
                 'Update available: $tag (you have v$current) — update file not found on the releases page.');
           } else {
             setState(() {
+              _updateBannerDismissed = false;
               updateTag = tag;
               updateAssetUrl = assetUrl;
               updateAssetName = expected;
@@ -1424,6 +1426,37 @@ class _HomePageState extends State<HomePage>
     // Single file: egui-style dialog layout. Batch (2+): table layout.
     final single = items.length == 1 ? items.first : null;
     return Column(children: [
+      // The opening update check reports here too, not just in
+      // Settings — otherwise nobody sees it (Shawn, 2026-12-15:
+      // every app checks for updates upon opening).
+      if (updateTag != null && !_updateBannerDismissed)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+          child: Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(children: [
+                Expanded(
+                  child: Text(
+                      'Update available: v$updateTag (you have v$appVersion)',
+                      style: const TextStyle(fontWeight: FontWeight.bold)),
+                ),
+                if (updateDownloading)
+                  Text(
+                      'Downloading… ${(updateProgress * 100).toStringAsFixed(0)}%')
+                else
+                  ElevatedButton(
+                      onPressed: _downloadAndInstallUpdate,
+                      child: const Text('Download & Install')),
+                const SizedBox(width: 8),
+                TextButton(
+                    onPressed: () =>
+                        setState(() => _updateBannerDismissed = true),
+                    child: const Text('Dismiss')),
+              ]),
+            ),
+          ),
+        ),
       Padding(
         padding: const EdgeInsets.all(12),
         child: DropTarget(
