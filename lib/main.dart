@@ -1252,13 +1252,13 @@ class _HomePageState extends State<HomePage>
   // Settings > Screenshots: capture the Rename tab (in whatever state
   // it is staged) and the whole Settings tab top to bottom, as PNGs
   // for updating the GitHub pictures. Stable filenames, overwritten
-  // each run, in Pictures/FileNamerAI.
+  // each run, in the Downloads folder.
 
   Directory _screenshotDir() {
     final home =
         Platform.environment[Platform.isWindows ? 'USERPROFILE' : 'HOME'];
     if (home != null && home.isNotEmpty) {
-      return Directory(p.join(home, 'Pictures', 'FileNamerAI'));
+      return Directory(p.join(home, 'Downloads'));
     }
     return Directory(
         p.join(Directory.systemTemp.path, 'FileNamerAI-screenshots'));
@@ -1291,17 +1291,6 @@ class _HomePageState extends State<HomePage>
     final wasExpanded = _advancedExpanded;
     try {
       await dir.create(recursive: true);
-      // Remove stale Settings shots from previous runs so an old
-      // settings-5.png cannot linger after a shorter capture.
-      await for (final e in dir.list()) {
-        if (e is File &&
-            RegExp(r'^settings-\d+\.png$').hasMatch(p.basename(e.path))) {
-          try {
-            await e.delete();
-          } catch (_) {}
-        }
-      }
-
       Future<void> settle() async {
         await WidgetsBinding.instance.endOfFrame;
         await Future.delayed(const Duration(milliseconds: 120));
@@ -1352,6 +1341,7 @@ class _HomePageState extends State<HomePage>
       if (!wasExpanded) setState(() => _advancedExpanded = true);
       _tabs.animateTo(1, duration: Duration.zero);
       await waitTab();
+      var settingsShots = 0;
       if (_settingsScroll.hasClients) {
         var offset = 0.0;
         var i = 1;
@@ -1368,8 +1358,19 @@ class _HomePageState extends State<HomePage>
           offset += pos.viewportDimension * 0.92;
           if (offset > max) offset = max;
         }
+        settingsShots = i - 1;
       } else {
         await shot('settings-1.png');
+        settingsShots = 1;
+      }
+      // Remove higher-numbered leftovers from a previous, longer
+      // capture so an old settings-5.png cannot linger. Downloads
+      // is a shared folder, so nothing else is touched.
+      for (var n = settingsShots + 1; n <= settingsShots + 20; n++) {
+        final stale = File(p.join(dir.path, 'settings-$n.png'));
+        try {
+          if (await stale.exists()) await stale.delete();
+        } catch (_) {}
       }
 
       if (mounted) {
@@ -1975,7 +1976,7 @@ class _HomePageState extends State<HomePage>
       const Text('Screenshots',
           style: TextStyle(fontWeight: FontWeight.bold)),
       const Text(
-          'Capture the Rename tab (as currently staged — empty, single file, or batch) and every part of Settings, scrolled top to bottom with Advanced expanded. Saved as PNGs in your Pictures folder under FileNamerAI, overwriting previous captures.'),
+          'Capture the Rename tab (as currently staged — empty, single file, or batch) and every part of Settings, scrolled top to bottom with Advanced expanded. Saved as PNGs in your Downloads folder, overwriting previous captures.'),
       Wrap(spacing: 8, children: [
         ElevatedButton.icon(
           onPressed: processing ? null : _captureAllTabs,
