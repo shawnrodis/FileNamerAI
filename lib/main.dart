@@ -61,7 +61,7 @@ import 'updater.dart';
 // so every install was offered its own version as an "update"
 // forever. The release checklist has five version locations;
 // this is one of them.
-const String appVersion = '1.4.8';
+const String appVersion = '1.4.9';
 
 class Settings {
   String ollamaUrl;
@@ -1218,7 +1218,7 @@ class _HomePageState extends State<HomePage>
     if (_capturing) return;
     setState(() {
       _capturing = true;
-      _shotStatus = 'Capturing…';
+      _shotStatus = '';
     });
     final dir = _screenshotDir();
     var saved = 0;
@@ -1245,6 +1245,23 @@ class _HomePageState extends State<HomePage>
         await WidgetsBinding.instance.endOfFrame;
       }
 
+      // Tab switches animate the page swipe even with a zero
+      // duration, so wait for the animation to finish (plus a
+      // minimum beat) before capturing, or the shot catches both
+      // tabs mid-swipe.
+      Future<void> waitTab() async {
+        final sw = Stopwatch()..start();
+        while (_tabs.indexIsChanging &&
+            sw.elapsed < const Duration(seconds: 2)) {
+          await Future.delayed(const Duration(milliseconds: 30));
+        }
+        final remaining = const Duration(milliseconds: 600) - sw.elapsed;
+        if (remaining > Duration.zero) {
+          await Future.delayed(remaining);
+        }
+        await settle();
+      }
+
       Future<void> shot(String name) async {
         final boundary = _shotKey.currentContext?.findRenderObject()
             as RenderRepaintBoundary?;
@@ -1261,7 +1278,7 @@ class _HomePageState extends State<HomePage>
       // batch), named for that state so staging each one in turn
       // builds the full set without overwriting.
       _tabs.animateTo(0, duration: Duration.zero);
-      await settle();
+      await waitTab();
       await shot(items.isEmpty
           ? 'rename-empty.png'
           : items.length == 1
@@ -1271,7 +1288,7 @@ class _HomePageState extends State<HomePage>
       // Settings tab with Advanced expanded, scrolled top to bottom.
       if (!wasExpanded) setState(() => _advancedExpanded = true);
       _tabs.animateTo(1, duration: Duration.zero);
-      await settle();
+      await waitTab();
       if (_settingsScroll.hasClients) {
         var offset = 0.0;
         var i = 1;
@@ -1282,7 +1299,9 @@ class _HomePageState extends State<HomePage>
           await settle();
           await shot('settings-$i.png');
           i++;
-          if (offset >= max) break;
+          // Stop once the bottom is visible in the shot just taken;
+          // a final clamped step would only duplicate it.
+          if (offset + pos.viewportDimension >= max || i > 50) break;
           offset += pos.viewportDimension * 0.92;
           if (offset > max) offset = max;
         }
@@ -1879,7 +1898,7 @@ class _HomePageState extends State<HomePage>
           'Capture the Rename tab (as currently staged — empty, single file, or batch) and every part of Settings, scrolled top to bottom with Advanced expanded. Saved as PNGs in your Pictures folder under FileNamerAI, overwriting previous captures.'),
       Wrap(spacing: 8, children: [
         ElevatedButton.icon(
-          onPressed: (_capturing || processing) ? null : _captureAllTabs,
+          onPressed: processing ? null : _captureAllTabs,
           icon: const Icon(Icons.photo_camera),
           label: const Text('Capture all tabs'),
         ),
