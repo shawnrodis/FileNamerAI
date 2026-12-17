@@ -107,6 +107,15 @@ or use the setup exe, then run the app inside it.
   earliest-date rule uses the photo/video embedded date + file Modified
   here, where the previous version also used file Created.
 
+## Donations
+
+File Namer AI is free and open source, and it will stay that way.
+If it helped you and you'd like to say thanks, donations are
+completely optional — any amount is good, and no amount is expected.
+
+- **Venmo:** [@Shawn-Rodis](https://venmo.com/u/Shawn-Rodis)
+- **Cash App:** [$ShawnRodis](https://cash.app/$ShawnRodis)
+
 ## License
 
 GNU General Public License v3.0 — see [LICENSE](LICENSE).
