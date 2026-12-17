@@ -132,6 +132,30 @@ jobs:
           else:
               print('Info.plist not found, skipping')
           PYEOF
+          # Unsandboxed (v1.4.12): the in-app bundle-swap
+          # self-update (mount dmg, ditto the new .app, helper
+          # swaps it into /Applications after quit) cannot work
+          # from inside the app sandbox, and a local file renamer
+          # needs broad file access anyway — same posture as the
+          # Windows build and Homestead. Ad-hoc signed, not an
+          # App Store build, so the sandbox is not required.
+          # Settings migrate out of the old sandbox container on
+          # first launch (loadSettings in lib/main.dart).
+          python3 - << 'PYEOF'
+          import pathlib, plistlib
+          for name in ('Release.entitlements', 'DebugProfile.entitlements'):
+              f = pathlib.Path('app/macos/Runner') / name
+              if not f.exists():
+                  print(name, 'not found, skipping')
+                  continue
+              with open(f, 'rb') as fh:
+                  d = plistlib.load(fh)
+              d['com.apple.security.app-sandbox'] = False
+              d['com.apple.security.network.client'] = True
+              with open(f, 'wb') as fh:
+                  plistlib.dump(d, fh)
+              print(name, 'sandbox off, network client on:', d)
+          PYEOF
           cd app
           flutter pub get
           flutter build macos --release

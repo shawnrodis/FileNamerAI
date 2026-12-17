@@ -24,9 +24,13 @@
 //  - Already-correctly-named files are left alone.
 //
 // NOTES (honest, not faked): Mac DMG ships since v1.4.5 (universal,
-// ad-hoc signed). Automatic update
-// install is implemented (verified download + delayed installer
-// launch, same pattern as Utility Closet). AI OCR for image-only PDFs works via the Rust core
+// ad-hoc signed). Automatic update (v1.4.12, modeled on Homestead):
+// on-opening GitHub check — the app's only network call besides
+// local Ollama, nothing is uploaded — with same-version patch
+// detection via the release asset fingerprint, per-asset dismiss,
+// SHA-256-verified download, silent NSIS install + relaunch on
+// Windows, and bundle-swap + quarantine strip + rollback on macOS,
+// with manual reinstall as the fallback. AI OCR for image-only PDFs works via the Rust core
 // (Ollama vision model), with a Force AI OCR toggle in Settings.
 // Windows right-click menu
 // install/remove is implemented via per-user HKCU reg commands. File "Created" time is NOT exposed by Dart's FileStat
@@ -42,6 +46,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -61,7 +66,7 @@ import 'updater.dart';
 // so every install was offered its own version as an "update"
 // forever. The release checklist has five version locations;
 // this is one of them.
-const String appVersion = '1.4.11';
+const String appVersion = '1.4.12';
 
 class Settings {
   String ollamaUrl;
@@ -269,6 +274,37 @@ Future<Settings> loadSettings() async {
     if (await f.exists()) {
       return Settings.fromJson(jsonDecode(await f.readAsString()));
     }
+    // v1.4.12 Mac builds run unsandboxed (the bundle-swap
+    // self-update cannot work from inside the app sandbox, and a
+    // local file renamer needs broad file access anyway — same
+    // posture as the Windows build and Homestead). Unsandboxed,
+    // the application-support folder moves out of the old sandbox
+    // container, so import the settings file from there once if
+    // the new location has none yet.
+    if (Platform.isMacOS) {
+      try {
+        final home = Platform.environment['HOME'] ?? '';
+        final containers =
+            Directory(p.join(home, 'Library', 'Containers'));
+        if (home.isNotEmpty && await containers.exists()) {
+          await for (final entry in containers.list()) {
+            final candidate = File(p.join(
+                entry.path,
+                'Data',
+                'Library',
+                'Application Support',
+                p.basename(entry.path),
+                'filenamer_ai_flutter_settings.json'));
+            if (await candidate.exists()) {
+              final s = Settings.fromJson(
+                  jsonDecode(await candidate.readAsString()));
+              await saveSettings(s);
+              return s;
+            }
+          }
+        }
+      } catch (_) {}
+    }
     // First launch only: import egui settings, then save them as the
     // new settings file so this never runs again.
     final migrated = await _migrateEguiSettings();
@@ -284,6 +320,92 @@ Future<void> saveSettings(Settings s) async {
   try {
     final f = await _settingsFile();
     await f.writeAsString(jsonEncode(s.toJson()));
+  } catch (_) {}
+}
+
+// ------------------------------------------------------- update state
+//
+// Auto-update bookkeeping, kept apart from Settings so Reset to
+// defaults cannot wipe it (mirrors Homestead's cfg.update):
+//  - installedFingerprint: fingerprint (name|size|updated_at|
+//    digest) of the release asset this install came from. Same
+//    version + different latest fingerprint = patched build.
+//  - dismissedFingerprint: the exact asset the user dismissed;
+//    that asset stays quiet, a re-uploaded one is offered again.
+// The pending/installed marker files bridge the quit-and-relaunch
+// gap: before installing, the new fingerprint is written to the
+// pending marker; the Windows .bat / macOS helper promotes it to
+// the installed marker only after a successful install, and
+// deletes it on failure/rollback — so the next launch records
+// exactly what actually landed, and a rolled-back update is
+// offered again instead of being silently swallowed.
+
+class UpdateState {
+  String installedFingerprint;
+  String dismissedFingerprint;
+  UpdateState({this.installedFingerprint = '', this.dismissedFingerprint = ''});
+}
+
+Future<Directory> _updateStateDir() async {
+  final dir = await getApplicationSupportDirectory();
+  await dir.create(recursive: true);
+  return dir;
+}
+
+Future<File> _updateStateFile() async =>
+    File(p.join((await _updateStateDir()).path, 'filenamer_update_state.json'));
+
+Future<File> _pendingMarkerFile() async =>
+    File(p.join((await _updateStateDir()).path, 'filenamer_update_pending.txt'));
+
+Future<File> _installedMarkerFile() async => File(
+    p.join((await _updateStateDir()).path, 'filenamer_update_installed.txt'));
+
+Future<UpdateState> loadUpdateState() async {
+  final state = UpdateState();
+  try {
+    final f = await _updateStateFile();
+    if (await f.exists()) {
+      final j = jsonDecode(await f.readAsString()) as Map<String, dynamic>;
+      state.installedFingerprint =
+          (j['installedFingerprint'] as String?) ?? '';
+      state.dismissedFingerprint =
+          (j['dismissedFingerprint'] as String?) ?? '';
+    }
+  } catch (_) {}
+  try {
+    final marker = await _installedMarkerFile();
+    final pending = await _pendingMarkerFile();
+    if (await marker.exists()) {
+      // A self-update landed since last launch: record its asset
+      // fingerprint as installed and clear any dismiss of it.
+      final fp = (await marker.readAsString()).trim();
+      if (fp.isNotEmpty) {
+        state.installedFingerprint = fp;
+        if (state.dismissedFingerprint == fp) {
+          state.dismissedFingerprint = '';
+        }
+      }
+      await marker.delete();
+      if (await pending.exists()) await pending.delete();
+      await saveUpdateState(state);
+    } else if (await pending.exists()) {
+      // A pending marker with no promotion means the install
+      // failed or rolled back (or never ran): drop it so the
+      // update is offered again on this launch's check.
+      await pending.delete();
+    }
+  } catch (_) {}
+  return state;
+}
+
+Future<void> saveUpdateState(UpdateState state) async {
+  try {
+    final f = await _updateStateFile();
+    await f.writeAsString(jsonEncode({
+      'installedFingerprint': state.installedFingerprint,
+      'dismissedFingerprint': state.dismissedFingerprint,
+    }));
   } catch (_) {}
 }
 
@@ -587,8 +709,14 @@ class _HomePageState extends State<HomePage>
   String updateAssetUrl = '';
   String updateAssetName = '';
   int updateAssetSize = 0;
+  String updateAssetDigest = '';
+  String updateFingerprint = '';
+  bool updateIsPatch = false;
   bool updateDownloading = false;
   double updateProgress = 0;
+  String? updateStage;
+  String? updateManualPath;
+  UpdateState _updateState = UpdateState();
   String menuStatus = 'Not checked';
   bool menuInstalled = false;
   int lastRenamed = 0;
@@ -600,7 +728,20 @@ class _HomePageState extends State<HomePage>
   bool _advancedExpanded = false;
   bool _capturing = false;
   String _shotStatus = '';
-  bool _updateBannerDismissed = false;
+
+  // The banner is silenced only for the exact asset the user
+  // dismissed (persisted per fingerprint); Settings still offers
+  // Update now for it, and a patched/re-uploaded asset re-offers.
+  bool get _updateBannerDismissed =>
+      updateFingerprint.isNotEmpty &&
+      updateFingerprint == _updateState.dismissedFingerprint;
+
+  bool get _updateBannerVisible =>
+      updateTag != null &&
+      (!_updateBannerDismissed ||
+          updateDownloading ||
+          updateStage != null ||
+          updateManualPath != null);
 
   @override
   void initState() {
@@ -612,13 +753,17 @@ class _HomePageState extends State<HomePage>
         settings = s;
         _settingsLoaded = true;
       });
+      // On-opening update check (every app checks upon opening),
+      // after the persisted update state loads so the patch
+      // baseline and per-asset dismiss are known before deciding.
+      _updateState = await loadUpdateState();
+      _checkUpdates();
       if (widget.initialPaths.isNotEmpty) {
         final added = await _addPaths(widget.initialPaths);
         await _proposeItems(added);
       }
     });
     if (Platform.isWindows) _checkMenu();
-    _checkUpdates();
   }
 
   Future<void> _save() => saveSettings(settings);
@@ -986,125 +1131,162 @@ class _HomePageState extends State<HomePage>
         '${blockedDuplicates ? ' Duplicate final names were blocked, not overwritten.' : ''}');
   }
 
+  // ---------------------------------------------------------- updates
+  //
+  // Modeled on Homestead's updater: check GitHub's latest release
+  // on opening, compare versions numerically, detect same-version
+  // patched builds by asset fingerprint, dismiss per asset, verify
+  // the download (exact name/size + SHA-256 when GitHub reports a
+  // digest), then install automatically — silent NSIS + relaunch
+  // on Windows, bundle swap + quarantine strip + rollback on
+  // macOS — with manual reinstall as the fallback. This check is
+  // the app's only network call besides local Ollama; no files or
+  // names are uploaded.
+
+  /// Fetch the latest release and this platform's exact asset.
+  /// Throws a StateError with a user-readable message on failure.
+  Future<({String tag, Map<String, dynamic> asset, String expected})>
+      _fetchLatestRelease() async {
+    final resp = await http.get(
+      Uri.parse(
+          'https://api.github.com/repos/shawnrodis/FileNamerAI/releases/latest'),
+      headers: {
+        'User-Agent': 'FileNamerAI',
+        'Accept': 'application/vnd.github+json'
+      },
+    ).timeout(const Duration(seconds: 15));
+    if (resp.statusCode != 200) {
+      throw StateError('HTTP ${resp.statusCode}');
+    }
+    final body = jsonDecode(resp.body) as Map<String, dynamic>;
+    final tag =
+        ((body['tag_name'] as String?) ?? '').replaceAll(RegExp(r'^v'), '');
+    if (tag.isEmpty) throw StateError('no releases found');
+    // Exact asset name, per platform — never a zip or a stray file.
+    // Windows: the NSIS installer. macOS: the DMG.
+    final expected = expectedUpdateAssetName(tag, Platform.isMacOS);
+    final asset = selectUpdateAsset((body['assets'] as List?) ?? [], expected);
+    final assetUrl =
+        asset == null ? '' : (asset['browser_download_url'] as String?) ?? '';
+    if (asset == null || assetUrl.isEmpty) {
+      throw StateError('update file $expected not found on the releases page');
+    }
+    return (tag: tag, asset: asset, expected: expected);
+  }
+
+  void _recordLatestAsset(
+      String tag, Map<String, dynamic> asset, String expected) {
+    updateTag = tag;
+    updateAssetUrl = (asset['browser_download_url'] as String?) ?? '';
+    updateAssetName = expected;
+    updateAssetSize = (asset['size'] as int?) ?? 0;
+    updateAssetDigest = (asset['digest'] as String?) ?? '';
+    updateFingerprint = fingerprintFromAsset(asset);
+  }
+
+  void _clearLatestAsset() {
+    updateTag = null;
+    updateAssetUrl = '';
+    updateAssetName = '';
+    updateAssetSize = 0;
+    updateAssetDigest = '';
+    updateFingerprint = '';
+    updateIsPatch = false;
+    updateManualPath = null;
+    updateStage = null;
+  }
+
   Future<void> _checkUpdates() async {
     setState(() {
       updateChecking = true;
       updateStatus = 'Checking…';
-      updateTag = null;
-      updateAssetUrl = '';
-      updateAssetName = '';
-      updateAssetSize = 0;
+      _clearLatestAsset();
     });
     try {
-      final resp = await http.get(
-        Uri.parse('https://api.github.com/repos/shawnrodis/FileNamerAI/releases/latest'),
-        headers: {'User-Agent': 'FileNamerAI', 'Accept': 'application/vnd.github+json'},
-      ).timeout(const Duration(seconds: 15));
-      if (resp.statusCode != 200) {
-        setState(() => updateStatus = 'Could not check for updates (HTTP ${resp.statusCode}).');
-      } else {
-        final body = jsonDecode(resp.body) as Map<String, dynamic>;
-        final tag = ((body['tag_name'] as String?) ?? '').replaceAll(RegExp(r'^v'), '');
-        final current = appVersion;
-        if (tag.isEmpty) {
-          setState(() => updateStatus = 'Could not check for updates (no releases found).');
-        } else if (!updateVersionNewer(tag, current)) {
-          setState(() => updateStatus = 'Up to date (v$current).');
-        } else {
-          // Exact asset name, per platform — never a zip or a stray file.
-          // Windows: the NSIS installer. macOS: the DMG.
-          final expected = expectedUpdateAssetName(tag, Platform.isMacOS);
-          final asset =
-              selectUpdateAsset((body['assets'] as List?) ?? [], expected);
-          // Extract before setState: a captured nullable local is
-          // not promoted inside the setState closure. An asset with
-          // an empty URL must count as not found: otherwise the
-          // Download button would show, and pressing it would hit
-          // the empty-URL early return in silence.
-          final assetUrl = asset == null
-              ? ''
-              : (asset['browser_download_url'] as String?) ?? '';
-          final assetSize = asset == null ? 0 : (asset['size'] as int?) ?? 0;
-          if (asset == null || assetUrl.isEmpty) {
-            setState(() => updateStatus =
-                'Update available: $tag (you have v$current) — update file not found on the releases page.');
-          } else {
-            setState(() {
-              _updateBannerDismissed = false;
-              updateTag = tag;
-              updateAssetUrl = assetUrl;
-              updateAssetName = expected;
-              updateAssetSize = assetSize;
-              updateStatus = 'Update available: $tag (you have v$current).';
-            });
-          }
-        }
+      final latest = await _fetchLatestRelease();
+      final tag = latest.tag;
+      final fingerprint = fingerprintFromAsset(latest.asset);
+      // First check with patch detection on this version: the
+      // current release asset is the baseline, so only a later
+      // same-version re-upload counts as a patched build.
+      if (updateVersionSame(tag, appVersion) &&
+          _updateState.installedFingerprint.isEmpty) {
+        _updateState.installedFingerprint = fingerprint;
+        await saveUpdateState(_updateState);
       }
+      final newer = updateVersionNewer(tag, appVersion);
+      final patched = patchAvailable(
+        latestVersion: tag,
+        currentVersion: appVersion,
+        installedFingerprint: _updateState.installedFingerprint,
+        dismissedFingerprint: _updateState.dismissedFingerprint,
+        latestFingerprint: fingerprint,
+      );
+      // A dismissed patch still records the asset so Settings can
+      // offer Update now; only the banner stays quiet.
+      final dismissedPatch = updateVersionSame(tag, appVersion) &&
+          _updateState.installedFingerprint.isNotEmpty &&
+          fingerprint != _updateState.installedFingerprint &&
+          fingerprint == _updateState.dismissedFingerprint;
+      setState(() {
+        if (newer || patched || dismissedPatch) {
+          _recordLatestAsset(tag, latest.asset, latest.expected);
+          updateIsPatch = patched || dismissedPatch;
+          updateStatus = updateIsPatch
+              ? 'Patched build available — v$tag was rebuilt since you installed it.'
+              : 'Update available: v$tag (you have v$appVersion).';
+        } else {
+          updateStatus = 'Up to date (v$appVersion).';
+        }
+      });
     } catch (e) {
-      setState(() => updateStatus = 'Could not check for updates: $e');
+      final msg = e is StateError ? e.message : '$e';
+      setState(() => updateStatus = 'Could not check for updates ($msg).');
     }
     setState(() => updateChecking = false);
   }
 
+  Future<void> _dismissUpdate() async {
+    if (updateFingerprint.isEmpty) return;
+    _updateState.dismissedFingerprint = updateFingerprint;
+    await saveUpdateState(_updateState);
+    setState(() => updateStatus =
+        'Dismissed — this exact build will not be offered again. '
+        'Update now in Settings still works, and a newer or patched build will be offered.');
+  }
+
   // Reinstall / patch: download the latest release and install it
   // over this copy, even when it is the same version — the repair
-  // path for a broken install. A newer release simply updates; an
+  // path for a broken install, and the manual fallback when an
+  // automatic update fails. A newer release simply updates; an
   // older one is refused so a reinstall can never downgrade.
   Future<void> _reinstallPatch() async {
     setState(() {
       updateChecking = true;
       updateStatus = 'Preparing reinstall…';
-      updateTag = null;
-      updateAssetUrl = '';
-      updateAssetName = '';
-      updateAssetSize = 0;
+      _clearLatestAsset();
     });
     try {
-      final resp = await http.get(
-        Uri.parse('https://api.github.com/repos/shawnrodis/FileNamerAI/releases/latest'),
-        headers: {'User-Agent': 'FileNamerAI', 'Accept': 'application/vnd.github+json'},
-      ).timeout(const Duration(seconds: 15));
-      if (resp.statusCode != 200) {
+      final latest = await _fetchLatestRelease();
+      final tag = latest.tag;
+      if (updateVersionNewer(appVersion, tag)) {
         setState(() => updateStatus =
-            'Could not prepare reinstall (HTTP ${resp.statusCode}).');
+            'Latest release is v$tag, older than your v$appVersion — reinstall skipped so it cannot downgrade you.');
       } else {
-        final body = jsonDecode(resp.body) as Map<String, dynamic>;
-        final tag = ((body['tag_name'] as String?) ?? '').replaceAll(RegExp(r'^v'), '');
-        final current = appVersion;
-        if (tag.isEmpty) {
-          setState(() => updateStatus =
-              'Could not prepare reinstall (no releases found).');
-        } else if (updateVersionNewer(current, tag)) {
-          setState(() => updateStatus =
-              'Latest release is v$tag, older than your v$current — reinstall skipped so it cannot downgrade you.');
-        } else {
-          final expected = expectedUpdateAssetName(tag, Platform.isMacOS);
-          final asset =
-              selectUpdateAsset((body['assets'] as List?) ?? [], expected);
-          final assetUrl = asset == null
-              ? ''
-              : (asset['browser_download_url'] as String?) ?? '';
-          final assetSize = asset == null ? 0 : (asset['size'] as int?) ?? 0;
-          if (asset == null || assetUrl.isEmpty) {
-            setState(() => updateStatus =
-                'Reinstall file not found on the releases page.');
-          } else {
-            setState(() {
-              updateAssetUrl = assetUrl;
-              updateAssetName = expected;
-              updateAssetSize = assetSize;
-              updateStatus = updateVersionNewer(tag, current)
-                  ? 'Installing v$tag (you have v$current) — downloading…'
-                  : 'Reinstalling v$tag over this copy — downloading…';
-            });
-            setState(() => updateChecking = false);
-            await _downloadAndInstallUpdate();
-            return;
-          }
-        }
+        setState(() {
+          _recordLatestAsset(tag, latest.asset, latest.expected);
+          updateIsPatch = updateVersionSame(tag, appVersion);
+          updateStatus = updateVersionNewer(tag, appVersion)
+              ? 'Installing v$tag (you have v$appVersion) — downloading…'
+              : 'Reinstalling v$tag over this copy — downloading…';
+        });
+        setState(() => updateChecking = false);
+        await _downloadAndInstallUpdate();
+        return;
       }
     } catch (e) {
-      setState(() => updateStatus = 'Could not prepare reinstall: $e');
+      final msg = e is StateError ? e.message : '$e';
+      setState(() => updateStatus = 'Could not prepare reinstall ($msg).');
     }
     setState(() => updateChecking = false);
   }
@@ -1114,9 +1296,12 @@ class _HomePageState extends State<HomePage>
     setState(() {
       updateDownloading = true;
       updateProgress = 0;
+      updateStage = null;
+      updateManualPath = null;
     });
     try {
-      final req = await http.Client().send(http.Request('GET', Uri.parse(updateAssetUrl)));
+      final req =
+          await http.Client().send(http.Request('GET', Uri.parse(updateAssetUrl)));
       if (req.statusCode != 200) throw StateError('HTTP ${req.statusCode}');
       final total = req.contentLength ?? updateAssetSize;
       final chunks = <int>[];
@@ -1124,64 +1309,295 @@ class _HomePageState extends State<HomePage>
       await for (final chunk in req.stream) {
         chunks.addAll(chunk);
         got += chunk.length;
-        if (total > 0) setState(() => updateProgress = got / total);
+        if (total > 0 && mounted) {
+          setState(() => updateProgress = got / total);
+        }
       }
-      // Verify before launching: a redirect/error page or truncated file
-      // must never be run as an installer, and must never exit the app.
-      // Windows: the installer must start with MZ. macOS: a DMG has no
-      // MZ header, so the check there is non-empty + exact size.
-      final isMac = Platform.isMacOS;
-      final verified = isMac
-          ? (chunks.isNotEmpty && (total <= 0 || got == total))
-          : (chunks.length >= 2 &&
-              chunks[0] == 0x4D &&
-              chunks[1] == 0x5A &&
-              (total <= 0 || got == total));
-      if (!verified) throw StateError('Download verification failed');
+      // Verify before anything runs: exact size, Windows MZ header,
+      // and SHA-256 against the digest GitHub reported (when it
+      // reported one). A redirect/error page or truncated file
+      // must never be installed, and must never exit the app.
+      if (chunks.isEmpty) throw StateError('download was empty');
+      if (updateAssetSize > 0 && got != updateAssetSize) {
+        throw StateError(
+            'downloaded size $got does not match release size $updateAssetSize');
+      }
+      if (total > 0 && got != total) {
+        throw StateError('download truncated ($got of $total bytes)');
+      }
+      if (!Platform.isMacOS &&
+          !(chunks.length >= 2 && chunks[0] == 0x4D && chunks[1] == 0x5A)) {
+        throw StateError('downloaded installer failed verification');
+      }
+      final actualSha = crypto.sha256.convert(chunks).toString();
+      if (!sha256Matches(updateAssetDigest, actualSha)) {
+        throw StateError('downloaded file failed SHA-256 verification');
+      }
       final dest = File(p.join(Directory.systemTemp.path, updateAssetName));
       await dest.writeAsBytes(chunks);
-      if (isMac) {
+      // Record what is about to be installed; the installer helper
+      // promotes this pending marker only on success (see the
+      // update-state comment above loadUpdateState).
+      try {
+        final pending = await _pendingMarkerFile();
+        final marker = await _installedMarkerFile();
+        if (await marker.exists()) await marker.delete();
+        await pending.writeAsString(updateFingerprint);
+      } catch (_) {}
+      if (Platform.isMacOS) {
         await _installMacUpdate(dest);
-        return; // macOS: the .dmg is opened above; the app keeps running.
+      } else {
+        await _installWindowsUpdate(dest);
       }
-      setState(() =>
-          updateStatus = 'Downloaded ${updateAssetName} — launching installer…');
-      // Do NOT run the installer directly: it would try to replace the
-      // running app exe while it is still locked. Write a tiny .bat
-      // that waits 2s (app fully closed by then), runs the installer,
-      // then deletes itself. The .bat survives the app exit because
-      // cmd owns it.
-      final cleanPath = dest.path.replaceAll('"', '');
-      final bat =
-          File('${Directory.systemTemp.path}\\FileNamerAI-update.bat');
-      await bat.writeAsString(
-          '@echo off\r\ntimeout /t 2 /nobreak >nul\r\nstart "" "$cleanPath"\r\ndel "%~f0"\r\n');
-      await Process.start('cmd', ['/C', bat.path]);
-      exit(0);
-    } catch (_) {
+    } catch (e) {
+      final msg = e is StateError ? e.message : '$e';
       setState(() {
         updateDownloading = false;
-        updateStatus = 'Download failed — check your connection and try again.';
+        updateStage = null;
+        updateStatus =
+            'Update failed ($msg) — check your connection and try Update now again, or use Reinstall / patch.';
       });
     }
   }
 
-  // macOS install, mirroring Homestead: open the downloaded .dmg and
-  // let the user drag the app into Applications. The app keeps
-  // running; it never touches its own bundle and does not exit.
-  // (The previous self-replace shell script is gone: its dollar-
-  // variable references were backslash-escaped in Dart strings, so
-  // bash received literal dollar text, hdiutil attach failed, and
-  // the script exited before rm/cp/open ever ran -- the app quit
-  // and the user was left on the old version with no error.)
-  Future<void> _installMacUpdate(File dmg) async {
-    final cmd = macOpenCommand(dmg.path);
+  /// Windows: silent NSIS install into the current install folder
+  /// + relaunch, via a .bat that waits for this process to exit
+  /// (the installer cannot replace the running exe). Falls back to
+  /// launching the installer GUI when a path cannot be embedded
+  /// safely in a batch file, or the .bat cannot be spawned — the
+  /// manual path, never a silent dead end.
+  Future<void> _installWindowsUpdate(File installer) async {
+    final exePath = Platform.resolvedExecutable;
+    final installDir = p.dirname(exePath);
+    final pending = await _pendingMarkerFile();
+    final marker = await _installedMarkerFile();
+    final paths = [
+      installer.path,
+      installDir,
+      exePath,
+      pending.path,
+      marker.path
+    ];
+    if (paths.every(windowsPathSafeForBat)) {
+      try {
+        final bat =
+            File(p.join(Directory.systemTemp.path, 'FileNamerAI-update.bat'));
+        await bat.writeAsString(windowsUpdateBatScript(
+          pid: pid,
+          installerPath: installer.path,
+          installDir: installDir,
+          exePath: exePath,
+          pendingMarker: pending.path,
+          installedMarker: marker.path,
+        ));
+        setState(() {
+          updateDownloading = false;
+          updateStage =
+              'Installing — File Namer AI will quit, update silently, and relaunch…';
+          updateStatus = updateStage!;
+        });
+        await Process.start('cmd', ['/C', bat.path],
+            mode: ProcessStartMode.detached);
+        exit(0);
+      } catch (_) {
+        // Fall through to the manual installer below.
+      }
+    }
     setState(() {
       updateDownloading = false;
+      updateStage = null;
+      updateManualPath = installer.path;
       updateStatus =
-          'Downloaded ${dmg.path.split('/').last} — disk image opened; drag FileNamerAI into Applications to update.';
+          'Downloaded ${updateAssetName} — launching the installer manually; complete its steps to update.';
     });
-    await Process.start(cmd[0], cmd.sublist(1));
+    try {
+      await Process.start(installer.path, [],
+          mode: ProcessStartMode.detached);
+      exit(0);
+    } catch (_) {
+      setState(() => updateStatus =
+          'Downloaded ${updateAssetName} to ${installer.path} — run it manually to update, or use Reinstall / patch.');
+    }
+  }
+
+  Future<void> _runChecked(String program, List<String> args) async {
+    final result = await Process.run(program, args);
+    if (result.exitCode != 0) {
+      final err = (result.stderr as String).trim();
+      throw StateError(
+          '$program failed${err.isEmpty ? '' : ': $err'}');
+    }
+  }
+
+  Future<String> _plistValue(File plist, String key) async {
+    try {
+      final result = await Process.run(
+          '/usr/libexec/PlistBuddy', ['-c', 'Print :$key', plist.path]);
+      if (result.exitCode != 0) return '';
+      return (result.stdout as String).trim();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// macOS: stage the new bundle from the downloaded .dmg
+  /// (mount read-only, ditto the .app out, verify it is the same
+  /// app, strip quarantine), then hand the swap to the helper
+  /// script and quit — the helper moves the old bundle aside,
+  /// moves the new one in, strips quarantine again, relaunches,
+  /// and rolls back on any failure (Homestead's flow). If staging
+  /// fails for any reason, the downloaded .dmg is offered for
+  /// manual install and the app keeps running.
+  Future<void> _installMacUpdate(File dmg) async {
+    setState(() {
+      updateDownloading = false;
+      updateStage = 'Preparing update…';
+      updateStatus = 'Preparing update…';
+    });
+    try {
+      final bundle = macBundleFromExe(Platform.resolvedExecutable);
+      if (bundle == null) {
+        throw StateError('not running from an .app bundle');
+      }
+      final staging =
+          Directory(p.join(Directory.systemTemp.path, 'filenamer-update-$pid'));
+      if (await staging.exists()) await staging.delete(recursive: true);
+      await staging.create(recursive: true);
+      final mount = Directory(p.join(staging.path, 'mnt'));
+      await mount.create();
+      final stagedApp = Directory(p.join(staging.path, 'FileNamerAI.app'));
+      var exeName = 'filenamer_ai_flutter';
+      await _runChecked('hdiutil', [
+        'attach',
+        '-nobrowse',
+        '-readonly',
+        '-mountpoint',
+        mount.path,
+        dmg.path,
+      ]);
+      try {
+        var src = Directory(p.join(mount.path, 'FileNamerAI.app'));
+        if (!await src.exists()) {
+          // Accept any single .app in the image, not just the
+          // expected name, before giving up to manual install.
+          final apps = await mount
+              .list()
+              .where((e) => e is Directory && e.path.endsWith('.app'))
+              .cast<Directory>()
+              .toList();
+          if (apps.length != 1) {
+            throw StateError('disk image does not contain FileNamerAI.app');
+          }
+          src = apps.single;
+        }
+        final srcPlist = File(p.join(src.path, 'Contents', 'Info.plist'));
+        final plistExe = await _plistValue(srcPlist, 'CFBundleExecutable');
+        if (plistExe.isNotEmpty) exeName = plistExe;
+        if (!await File(p.join(src.path, 'Contents', 'MacOS', exeName))
+            .exists()) {
+          throw StateError('disk image app is missing its executable');
+        }
+        // Same app? Compare bundle identifiers when both read
+        // cleanly, without hardcoding the generated identifier.
+        final srcId = await _plistValue(srcPlist, 'CFBundleIdentifier');
+        final targetId = await _plistValue(
+            File(p.join(bundle, 'Contents', 'Info.plist')),
+            'CFBundleIdentifier');
+        if (srcId.isNotEmpty && targetId.isNotEmpty && srcId != targetId) {
+          throw StateError('unexpected bundle identifier $srcId');
+        }
+        await _runChecked('ditto', [src.path, stagedApp.path]);
+      } finally {
+        try {
+          await Process.run('hdiutil', ['detach', mount.path]);
+        } catch (_) {}
+      }
+      // Downloaded in-app, so normally no quarantine flag; strip
+      // defensively (the helper strips again after the swap).
+      try {
+        await Process.run(
+            'xattr', ['-dr', 'com.apple.quarantine', stagedApp.path]);
+      } catch (_) {}
+      final backup =
+          p.join(p.dirname(bundle), '.FileNamerAI.app.update-backup');
+      final helper = File(p.join(staging.path, 'filenamer-update-helper.sh'));
+      await helper.writeAsString(macUpdateHelperScript);
+      try {
+        await Process.run('chmod', ['755', helper.path]);
+      } catch (_) {}
+      final pending = await _pendingMarkerFile();
+      final marker = await _installedMarkerFile();
+      setState(() {
+        updateStage =
+            'Installing — File Namer AI will quit, update, and relaunch…';
+        updateStatus = updateStage!;
+      });
+      await Process.start(
+        '/bin/sh',
+        [
+          helper.path,
+          '$pid',
+          bundle,
+          stagedApp.path,
+          backup,
+          p.join(staging.path, 'update.log'),
+          dmg.path,
+          exeName,
+          pending.path,
+          marker.path,
+        ],
+        mode: ProcessStartMode.detached,
+      );
+      exit(0);
+    } catch (e) {
+      final msg = e is StateError ? e.message : '$e';
+      // Manual fallback: keep the downloaded .dmg, drop the
+      // pending marker so the update is offered again if the
+      // manual install does not happen, and keep running.
+      try {
+        final pending = await _pendingMarkerFile();
+        if (await pending.exists()) await pending.delete();
+      } catch (_) {}
+      setState(() {
+        updateDownloading = false;
+        updateStage = null;
+        updateManualPath = dmg.path;
+        updateStatus =
+            'Automatic update failed ($msg). Open the downloaded disk image and drag FileNamerAI into Applications to install manually.';
+      });
+    }
+  }
+
+  Future<void> _openManualUpdate() async {
+    final path = updateManualPath;
+    if (path == null) return;
+    try {
+      if (Platform.isMacOS) {
+        final cmd = macOpenCommand(path);
+        await Process.start(cmd[0], cmd.sublist(1));
+        setState(() => updateStatus =
+            'Disk image opened — drag FileNamerAI into Applications to update, then relaunch it.');
+      } else {
+        await Process.start(path, [], mode: ProcessStartMode.detached);
+        exit(0);
+      }
+    } catch (_) {
+      setState(() =>
+          updateStatus = 'Could not open $path — install it manually.');
+    }
+  }
+
+  Future<void> _openReleasesPage() async {
+    const url = 'https://github.com/shawnrodis/FileNamerAI/releases/latest';
+    try {
+      if (Platform.isWindows) {
+        await Process.start('cmd', ['/c', 'start', '', url]);
+      } else if (Platform.isMacOS) {
+        await Process.start('open', [url]);
+      } else {
+        await Process.start('xdg-open', [url]);
+      }
+    } catch (_) {}
   }
 
   Future<void> _checkMenu() async {
@@ -1429,31 +1845,53 @@ class _HomePageState extends State<HomePage>
       // The opening update check reports here too, not just in
       // Settings — otherwise nobody sees it (Shawn, 2026-12-15:
       // every app checks for updates upon opening).
-      if (updateTag != null && !_updateBannerDismissed)
+      if (_updateBannerVisible)
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
           child: Card(
             child: Padding(
               padding: const EdgeInsets.all(12),
-              child: Row(children: [
-                Expanded(
-                  child: Text(
-                      'Update available: v$updateTag (you have v$appVersion)',
-                      style: const TextStyle(fontWeight: FontWeight.bold)),
-                ),
-                if (updateDownloading)
-                  Text(
-                      'Downloading… ${(updateProgress * 100).toStringAsFixed(0)}%')
-                else
-                  ElevatedButton(
-                      onPressed: _downloadAndInstallUpdate,
-                      child: const Text('Download & Install')),
-                const SizedBox(width: 8),
-                TextButton(
-                    onPressed: () =>
-                        setState(() => _updateBannerDismissed = true),
-                    child: const Text('Dismiss')),
-              ]),
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(children: [
+                      Expanded(
+                        child: Text(
+                            updateDownloading
+                                ? 'Downloading v$updateTag… ${(updateProgress * 100).toStringAsFixed(0)}%'
+                                : updateStage ??
+                                    (updateIsPatch
+                                        ? 'Patched build available — v$updateTag was rebuilt since you installed it'
+                                        : 'Update available: v$updateTag (you have v$appVersion)'),
+                            style:
+                                const TextStyle(fontWeight: FontWeight.bold)),
+                      ),
+                      if (!updateDownloading && updateStage == null) ...[
+                        ElevatedButton(
+                            onPressed: _downloadAndInstallUpdate,
+                            child: const Text('Update now')),
+                        const SizedBox(width: 8),
+                        TextButton(
+                            onPressed: _dismissUpdate,
+                            child: const Text('Dismiss')),
+                      ],
+                    ]),
+                    if (updateManualPath != null) ...[
+                      const SizedBox(height: 8),
+                      Text(updateStatus),
+                      const SizedBox(height: 8),
+                      Wrap(spacing: 8, children: [
+                        ElevatedButton(
+                            onPressed: _openManualUpdate,
+                            child: Text(Platform.isMacOS
+                                ? 'Open downloaded disk image'
+                                : 'Run downloaded installer')),
+                        TextButton(
+                            onPressed: _openReleasesPage,
+                            child: const Text('Open releases page')),
+                      ]),
+                    ],
+                  ]),
             ),
           ),
         ),
@@ -1724,17 +2162,49 @@ class _HomePageState extends State<HomePage>
           ),
         ),
       ]),
+      Text(
+          'You\'re running v$appVersion. The app checks GitHub for updates each time it opens — that check is its only network call besides local Ollama; no files or names are uploaded. '
+          '${Platform.isMacOS ? 'Update now downloads the disk image in-app (verified by name, size and SHA-256), swaps the app bundle in place, and relaunches — no browser download, no quarantine prompt. If anything fails, the old version is restored and the downloaded disk image is offered for manual install.' : 'Update now downloads the installer in-app (verified by name, size and SHA-256), installs silently over this copy, and relaunches.'}'),
       const Text(
-          'Reinstall / patch downloads the latest release and installs it over this copy — use it to repair a broken install.'),
+          'Reinstall / patch downloads the latest release and installs it over this copy — use it to repair a broken install, or as the manual fallback if an automatic update fails.'),
       if (updateTag != null) ...[
         const SizedBox(height: 8),
-        ElevatedButton(
-          onPressed: updateDownloading ? null : _downloadAndInstallUpdate,
-          child: const Text('Download & Install'),
-        ),
+        Row(children: [
+          Expanded(
+            child: ElevatedButton(
+              onPressed: (updateDownloading || updateStage != null)
+                  ? null
+                  : _downloadAndInstallUpdate,
+              child: const Text('Update now'),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: TextButton(
+              onPressed: (updateDownloading || updateStage != null)
+                  ? null
+                  : _dismissUpdate,
+              child: const Text('Dismiss this build'),
+            ),
+          ),
+        ]),
+      ],
+      if (updateManualPath != null) ...[
+        const SizedBox(height: 8),
+        Wrap(spacing: 8, children: [
+          ElevatedButton(
+              onPressed: _openManualUpdate,
+              child: Text(Platform.isMacOS
+                  ? 'Open downloaded disk image'
+                  : 'Run downloaded installer')),
+          TextButton(
+              onPressed: _openReleasesPage,
+              child: const Text('Open releases page')),
+        ]),
       ],
       if (updateDownloading)
         Text('Downloading… ${(updateProgress * 100).toStringAsFixed(0)}%'),
+      if (updateStage != null && !updateDownloading) Text(updateStage!),
       const SizedBox(height: 16),
       // (b) Local AI (Ollama).
       const Text('Local AI (Ollama)',
@@ -2027,7 +2497,7 @@ class _HomePageState extends State<HomePage>
           '• The Advanced photo/video naming section above can change any of these defaults.'),
       const SizedBox(height: 16),
       const Text(
-        'Notes: Mac build ships as a universal DMG since v1.4.5. Automatic update install is implemented (verified download + delayed installer launch). AI OCR for image-only PDFs now works via the Rust core (Ollama vision model), and file Created time works via Rust. Settings are saved on disk and reloaded on launch.',
+        'Notes: Mac build ships as a universal DMG since v1.4.5. Automatic update (v1.4.12): on-opening GitHub check with same-version patch detection, Update now installs and relaunches (silent installer on Windows, bundle swap with rollback on Mac), Dismiss silences one exact build, Reinstall / patch is the manual fallback. AI OCR for image-only PDFs now works via the Rust core (Ollama vision model), and file Created time works via Rust. Settings are saved on disk and reloaded on launch.',
         style: TextStyle(color: Colors.grey),
       ),
       const SizedBox(height: 16),

@@ -8,7 +8,9 @@ Right-click any file, or drag files onto the app, to rename them locally:
 photos and videos get automatic, customizable date-based names, documents —
 including Word, Excel, and PowerPoint files — get smart names from their
 contents, in batches too. Available for Windows and Mac.
-No cloud, no uploads.
+No cloud, no uploads — naming is fully local. The one network call the
+app makes besides local Ollama is checking GitHub for a newer release of
+itself (below); no files or names are ever sent anywhere.
 
 Built with a Rust core and a [Flutter](https://flutter.dev/) UI, in the
 style of RustDesk: all naming, extraction, and Ollama logic lives in
@@ -44,6 +46,39 @@ Grab the latest release from
   an uninstaller.
 - **Mac:** `FileNamerAI-vX.Y.Z.dmg` — available since v1.4.5.
 
+## What's new in v1.4.12
+
+- **Automatic update, modeled on Homestead.** The app checks GitHub for
+  updates each time it opens. A newer version — or a same-version
+  *patched build* (detected by the release asset's fingerprint:
+  name|size|updated_at|digest, so a rebuilt release under the same
+  version number is still offered) — shows a banner on the Rename tab
+  and in Settings, with **Update now** and **Dismiss**. Dismiss is per
+  exact build: that build stays quiet, a newer or re-patched one is
+  offered again, and Update now in Settings still works after a
+  dismiss.
+- **Update now installs and relaunches.** The download is verified
+  (exact asset name and size, plus SHA-256 against the digest GitHub
+  reports) before anything runs. On Windows the installer then runs
+  silently over the current copy and the app relaunches. On Mac the
+  disk image is downloaded in-app, the new app bundle is swapped in
+  place (quarantine stripped, so no Gatekeeper prompt), and the app
+  relaunches — if anything fails, the old version is restored and the
+  downloaded disk image is offered for manual install instead.
+- **Manual fallback stays.** Settings > **Reinstall / patch** still
+  downloads the latest release and installs it over the current copy,
+  for repairing a broken install.
+- The update check is the app's only network call besides local
+  Ollama: it asks GitHub for the latest release of this repo and
+  downloads that release's installer/disk image. Nothing is uploaded.
+- Mac builds now run unsandboxed (like the Windows build and
+  Homestead): the bundle-swap self-update cannot work from inside the
+  app sandbox, and a local file renamer needs broad file access
+  anyway. Settings migrate out of the old sandbox container on first
+  launch.
+- Optional donation links (Venmo / Cash App) at the bottom of this
+  README — any amount, none expected.
+
 ## How it works
 
 1. Run the app once and click **"Add to right-click menu"** (writes a
@@ -77,12 +112,16 @@ Grab the latest release from
 
 ## Settings
 
-Settings mirror the previous version: Ollama connection and models
+Settings mirror the previous version: Check for updates / Update now /
+Dismiss this build / Reinstall / patch at the top, Ollama connection and models
 (Check, Download & Install Ollama, Download missing models, per-model
 download with progress), right-click menu, advanced photo/video naming
 (date order, separator, time on/off, seconds rule, timestamp source,
 collision suffix, prefix/suffix, live preview), Reset to defaults, and
-Check for updates and Reinstall / patch at the top (Reinstall / patch downloads the latest release and installs it over the current copy, for repairing a broken install). The app follows your Windows light/dark
+The app also checks for updates on opening and offers Update now in a
+banner (see What's new in v1.4.12); Reinstall / patch downloads the
+latest release and installs it over the current copy, for repairing a
+broken install. The app follows your Windows light/dark
 mode automatically.
 
 ## Building (Windows, via GitHub Actions)
@@ -101,8 +140,10 @@ or use the setup exe, then run the app inside it.
 - AI OCR for image-only PDFs via Ollama vision — not wired up yet
   (the vision model field exists in Settings, but image-only PDFs fall
   back to date-based names for now).
-- Automatic update installer — Check for updates only reports
-  availability for now; download the new release from the releases page.
+- Automatic update needs the app installed as a normal app (Windows
+  installer folder / Mac .app bundle). A copy run from an extracted
+  zip or a bare binary falls back to manual install — the downloaded
+  installer/disk image is offered instead of swapping in place.
 - File Created time is not available in Dart on all platforms, so the
   earliest-date rule uses the photo/video embedded date + file Modified
   here, where the previous version also used file Created.

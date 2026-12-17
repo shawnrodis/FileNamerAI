@@ -8,7 +8,7 @@
 ; flutter_assets) must all be installed together.
 
 !define APP_NAME "File Namer AI"
-!define APP_VERSION "1.4.11"
+!define APP_VERSION "1.4.12"
 !define APP_PUBLISHER "Shawn Rodis"
 !define APP_URL "https://github.com/shawnrodis/FileNamerAI"
 
@@ -19,6 +19,8 @@ RequestExecutionLevel user
 ShowInstDetails show
 
 !include "MUI2.nsh"
+!include "LogicLib.nsh"
+!include "Sections.nsh"
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -69,6 +71,18 @@ SectionEnd
 Section "Desktop Icon" SecDesktop
   CreateShortcut "$DESKTOP\File Namer AI.lnk" "$INSTDIR\filenamer_ai_flutter.exe"
 SectionEnd
+
+; Silent installs are the in-app auto-update (v1.4.12: the app
+; downloads this installer, runs it with /S into the current
+; install folder, and relaunches). A silent update must not
+; recreate a desktop icon the user chose not to have, so the
+; Desktop Icon section is unselected in silent mode; the GUI
+; default (checked) is unchanged for manual installs.
+Function .onInit
+  ${If} ${Silent}
+    SectionSetFlags ${SecDesktop} 0
+  ${EndIf}
+FunctionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecApp} "Installs the application, registers the right-click context menu, and adds Start Menu shortcuts."

@@ -30,6 +30,13 @@ jobs:
           if (Test-Path $mainCpp) {
             (Get-Content $mainCpp -Raw) -replace 'filenamer_ai_flutter', 'File Namer AI' | Set-Content $mainCpp
           }
+      - name: Run updater unit tests
+        run: |
+          Copy-Item -Force test/updater_test.dart app/test/updater_test.dart
+          Remove-Item -Force -ErrorAction SilentlyContinue app/test/widget_test.dart
+          cd app
+          flutter pub get
+          flutter test test/updater_test.dart
       - name: Build Windows release
         run: |
           cd app
@@ -55,4 +62,4 @@ jobs:
           name: file-namer-ai-windows
           path: |
             FileNamerAI-Windows.zip
-            installer/FileNamerAI-Setup-v1.4.11.exe
+            installer/FileNamerAI-Setup-v1.4.12.exe
