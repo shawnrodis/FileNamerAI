@@ -24,6 +24,7 @@ const DEFAULT_MODEL: &str = "qwen2.5:3b";
 const DEFAULT_VISION_MODEL: &str = "moondream";
 const MAX_CONTENT_CHARS: usize = 4000;
 const MENU_KEY: &str = r"HKCU\Software\Classes\*\shell\FileNamerAI";
+const QUICK_MENU_KEY: &str = r"HKCU\Software\Classes\*\shell\FileNamerAIQuick";
 const OLLAMA_SETUP_URL: &str = "https://ollama.com/download/OllamaSetup.exe";
 
 #[cfg(windows)]
@@ -1108,25 +1109,30 @@ fn run_reg(args: &[&str]) -> Result<String, String> {
     }
 }
 
+
+fn install_verb(key: &str, label: &str, exe_s: &str, extra_arg: &str) -> Result<(), String> {
+    run_reg(&["add", key, "/ve", "/d", label, "/f"])?;
+    run_reg(&["add", key, "/v", "Icon", "/d", exe_s, "/f"])?;
+    run_reg(&["add", key, "/v", "MultiSelectModel", "/d", "Player", "/f"])?;
+    let cmd_key = format!("{key}\\command");
+    let cmd = format!("\"{exe_s}\" {extra_arg}\"%1\"");
+    run_reg(&["add", &cmd_key, "/ve", "/d", &cmd, "/f"])?;
+    Ok(())
+}
+
+fn install_both_verbs(exe_s: &str) -> Result<(), String> {
+    install_verb(MENU_KEY, "Rename with File Namer AI", exe_s, "")?;
+    install_verb(QUICK_MENU_KEY, "Quick rename with File Namer AI", exe_s, "--quick-rename ")?;
+    Ok(())
+}
+
 fn menu_installed() -> bool {
     run_reg(&["query", MENU_KEY]).is_ok()
 }
 
 fn install_menu() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let exe_s = exe.to_string_lossy();
-    run_reg(&["add", MENU_KEY, "/ve", "/d", "Rename with File Namer AI", "/f"])?;
-    run_reg(&["add", MENU_KEY, "/v", "Icon", "/d", &exe_s, "/f"])?;
-    // "Player" = one invocation with EVERY selected file, so multi-select
-    // opens a single batch window instead of one window per file.
-    // (Document would be one invocation per file — the opposite.)
-    run_reg(&[
-        "add", MENU_KEY, "/v", "MultiSelectModel", "/d", "Player", "/f",
-    ])?;
-    let cmd_key = format!("{MENU_KEY}\\command");
-    let cmd = format!("\"{exe_s}\" \"%1\"");
-    run_reg(&["add", &cmd_key, "/ve", "/d", &cmd, "/f"])?;
-    Ok(())
+    install_both_verbs(&exe.to_string_lossy())
 }
 
 /// Existing installs predate multi-select support (v1.3.0 even set the
@@ -1138,6 +1144,17 @@ fn ensure_multiselect() {
     let _ = run_reg(&[
         "add", MENU_KEY, "/v", "MultiSelectModel", "/d", "Player", "/f",
     ]);
+    // Existing installs predate Quick rename: add its verb too.
+    if run_reg(&["query", QUICK_MENU_KEY]).is_err() {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = install_verb(
+                QUICK_MENU_KEY,
+                "Quick rename with File Namer AI",
+                &exe.to_string_lossy(),
+                "--quick-rename ",
+            );
+        }
+    }
 }
 
 /// Current MultiSelectModel value, for the Settings diagnostic line.
@@ -1153,6 +1170,7 @@ fn multiselect_model() -> Option<String> {
 
 fn uninstall_menu() -> Result<(), String> {
     run_reg(&["delete", MENU_KEY, "/f"])?;
+    let _ = run_reg(&["delete", QUICK_MENU_KEY, "/f"]);
     Ok(())
 }
 
@@ -1674,13 +1692,7 @@ fn install_menu_with_exe(exe_path: &str) -> Result<(), String> {
     } else {
         exe_path.to_string()
     };
-    run_reg(&["add", MENU_KEY, "/ve", "/d", "Rename with File Namer AI", "/f"])?;
-    run_reg(&["add", MENU_KEY, "/v", "Icon", "/d", &exe_s, "/f"])?;
-    run_reg(&["add", MENU_KEY, "/v", "MultiSelectModel", "/d", "Player", "/f"])?;
-    let cmd_key = format!("{MENU_KEY}\\command");
-    let cmd = format!("\"{exe_s}\" \"%1\"");
-    run_reg(&["add", &cmd_key, "/ve", "/d", &cmd, "/f"])?;
-    Ok(())
+    install_both_verbs(&exe_s)
 }
 
 fn cstr_to_string(ptr: *const c_char) -> String {

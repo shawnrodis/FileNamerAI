@@ -519,9 +519,10 @@ String stripTrailingSuffix(String stem) {
 // expired. The coordinator now collects for at least 900 ms and
 // keeps going until no new file has arrived for 700 ms (10 s hard
 // cap), so the batch closes when arrivals actually stop.
-Future<List<String>> _coordinateFiles(List<String> files) async {
+Future<List<String>> _coordinateFiles(List<String> files,
+    {String batchDir = 'FileNamerAI-batch'}) async {
   if (!Platform.isWindows || files.length != 1) return files;
-  final dir = Directory(p.join(Directory.systemTemp.path, 'FileNamerAI-batch'));
+  final dir = Directory(p.join(Directory.systemTemp.path, batchDir));
   try {
     dir.createSync(recursive: true);
   } catch (_) {
@@ -636,6 +637,92 @@ Future<List<String>> _coordinateFiles(List<String> files) async {
   return all;
 }
 
+
+// Quick rename (right-click, no confirmation): photos/videos only,
+// renamed in place with the deterministic date rules. Any other
+// file type is never renamed silently — it opens the normal window
+// instead (see main). Collisions get _1-style suffixes via the same
+// resolve_batch as the window; a rename never overwrites.
+Future<void> _quickRename(List<String> files) async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final logFile = File(p.join(
+      Directory.systemTemp.path, 'FileNamerAI-quick-rename.log'));
+  void log(String s) {
+    try {
+      logFile.writeAsStringSync('${DateTime.now()} $s\n',
+          mode: FileMode.append);
+    } catch (_) {}
+  }
+
+  try {
+    final settings = await loadSettings();
+    final configJson = jsonEncode(settings.toJson());
+    final items = files.map((f) => FileItem(File(f))).toList();
+    for (final item in items) {
+      try {
+        final result =
+            await RustBridge.propose(item.file.path, configJson, 0);
+        final kind = result['kind'] as String? ?? 'error';
+        if (kind == 'date' &&
+            (result['proposed'] as String? ?? '').isNotEmpty) {
+          item.proposed = result['proposed'] as String;
+          item.source = result['date_source'] as String? ?? '';
+          item.proposeError = false;
+        } else {
+          item.proposed = item.stem;
+          item.proposeError = true;
+          log('left alone: ${item.baseName} (${result['error'] ?? kind})');
+        }
+      } catch (e) {
+        item.proposed = item.stem;
+        item.proposeError = true;
+        log('left alone: ${item.baseName} ($e)');
+      }
+    }
+    final rows = items.map((item) {
+      final kind = kindForExt(item.ext);
+      final isDate = kind == FileKind.photo || kind == FileKind.video;
+      return {
+        'path': item.file.path,
+        'current_name': item.baseName,
+        'ext': item.ext,
+        'proposed': item.proposed,
+        'ready': !item.proposeError && item.proposed.isNotEmpty,
+        'error': item.proposeError,
+        'date_source': isDate ? item.source : null,
+      };
+    }).toList();
+    final resolved = RustBridge.resolveBatch(jsonEncode({
+      'photo_collision_suffix': settings.collisionStyle,
+      'rows': rows,
+    }));
+    final results = (resolved['results'] as List?) ?? [];
+    var renamed = 0;
+    for (var i = 0; i < items.length && i < results.length; i++) {
+      final item = items[i];
+      final r = results[i] as Map<String, dynamic>;
+      if (r['status'] != 'ready') continue;
+      final finalName = r['final_name'] as String? ?? '';
+      if (finalName.isEmpty || finalName == item.baseName) continue;
+      final target = p.join(p.dirname(item.file.path), finalName);
+      if (File(target).existsSync()) {
+        log('blocked, target exists: $finalName');
+        continue;
+      }
+      try {
+        await item.file.rename(target);
+        renamed++;
+        log('renamed: ${item.baseName} -> $finalName');
+      } catch (e) {
+        log('rename failed: ${item.baseName} ($e)');
+      }
+    }
+    log('quick rename done: $renamed of ${items.length} renamed');
+  } catch (e) {
+    log('quick rename failed: $e');
+  }
+}
+
 Future<void> main(List<String> args) async {
   // Right-click (and any shell launch) passes file paths as arguments.
   // Flutter desktop delivers them via main's args; fall back to
@@ -647,6 +734,28 @@ Future<void> main(List<String> args) async {
   }
   var files =
       initial.where((f) => File(f).existsSync()).toList();
+  final quickRename = [...args, ...Platform.executableArguments]
+      .contains('--quick-rename');
+  if (quickRename) {
+    files = await _coordinateFiles(files,
+        batchDir: 'FileNamerAI-quick-batch');
+    // Media renames in place; anything else opens the window below
+    // with those files loaded, so AI naming always gets a review.
+    final media = <String>[];
+    final rest = <String>[];
+    for (final f in files) {
+      final kind =
+          kindForExt(p.extension(f).replaceFirst('.', '').toLowerCase());
+      if (kind == FileKind.photo || kind == FileKind.video) {
+        media.add(f);
+      } else {
+        rest.add(f);
+      }
+    }
+    if (media.isNotEmpty) await _quickRename(media);
+    if (rest.isEmpty) exit(0);
+    files = rest;
+  }
   if (Platform.isWindows) {
     // Coordinate first so straggler processes hand off their file
     // and exit before doing any other startup work; the coordinator

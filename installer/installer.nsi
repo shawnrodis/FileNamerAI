@@ -52,6 +52,10 @@ Section "File Namer AI" SecApp
   WriteRegStr HKCU "Software\Classes\*\shell\FileNamerAI" "Icon" "$INSTDIR\filenamer_ai_flutter.exe"
   WriteRegStr HKCU "Software\Classes\*\shell\FileNamerAI" "MultiSelectModel" "Player"
   WriteRegStr HKCU "Software\Classes\*\shell\FileNamerAI\command" "" '"$INSTDIR\filenamer_ai_flutter.exe" "%1"'
+  WriteRegStr HKCU "Software\Classes\*\shell\FileNamerAIQuick" "" "Quick rename with File Namer AI"
+  WriteRegStr HKCU "Software\Classes\*\shell\FileNamerAIQuick" "Icon" "$INSTDIR\filenamer_ai_flutter.exe"
+  WriteRegStr HKCU "Software\Classes\*\shell\FileNamerAIQuick" "MultiSelectModel" "Player"
+  WriteRegStr HKCU "Software\Classes\*\shell\FileNamerAIQuick\command" "" '"$INSTDIR\filenamer_ai_flutter.exe" --quick-rename "%1"'
 
   ; Add/Remove Programs entry (per-user).
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\FileNamerAI" "DisplayName" "${APP_NAME}"
@@ -103,6 +107,7 @@ Section "Uninstall"
   RMDir "$INSTDIR"
 
   DeleteRegKey HKCU "Software\Classes\*\shell\FileNamerAI"
+  DeleteRegKey HKCU "Software\Classes\*\shell\FileNamerAIQuick"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\FileNamerAI"
 
   Delete "$SMPROGRAMS\File Namer AI\File Namer AI.lnk"

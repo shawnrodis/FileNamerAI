@@ -38,7 +38,9 @@ Get the latest build from
    one-time download. Photos and videos do not need Ollama at all.
 3. Right-click files and choose "Rename with File Namer AI", or drag
    files onto the app. One file opens the rename dialog; several open
-   the batch table.
+   the batch table. On Windows, "Quick rename with File Namer AI"
+   renames photos and videos in place with no window; other file
+   types open the app instead. (The right-click menu is Windows-only.)
 
 ## How names are picked
 
