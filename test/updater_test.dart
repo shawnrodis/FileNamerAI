@@ -200,7 +200,7 @@ void main() {
       expect(expectedSha256(''), isNull);
       expect(expectedSha256('md5:abc'), isNull);
       expect(expectedSha256('sha256:nothex'), isNull);
-      expect(sha256Matches('', hex), isTrue);
+      expect(sha256Matches('', hex), isFalse);
     });
     test('match and mismatch', () {
       expect(sha256Matches('sha256:$hex', hex), isTrue);

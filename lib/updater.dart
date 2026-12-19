@@ -154,12 +154,11 @@ String? expectedSha256(String digest) {
 }
 
 /// True when a downloaded file's SHA-256 hex matches the digest
-/// GitHub reported. A missing/invalid digest returns true (nothing
-/// to verify against — size/name checks still apply), matching
-/// Homestead, which verifies the digest only when one is provided.
+/// GitHub reported. Missing/invalid digest fails closed: an
+/// unverifiable download is never auto-installed.
 bool sha256Matches(String digest, String actualHex) {
   final want = expectedSha256(digest);
-  if (want == null) return true;
+  if (want == null) return false;
   return want == actualHex.trim().toLowerCase();
 }
 

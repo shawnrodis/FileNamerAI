@@ -1319,7 +1319,9 @@ class _HomePageState extends State<HomePage>
       // current release asset is the baseline, so only a later
       // same-version re-upload counts as a patched build.
       if (updateVersionSame(tag, appVersion) &&
-          _updateState.installedFingerprint.isEmpty) {
+          (_updateState.installedFingerprint.isEmpty ||
+              !_updateState.installedFingerprint.startsWith(
+                  '${expectedUpdateAssetName(appVersion, Platform.isMacOS)}|'))) {
         _updateState.installedFingerprint = fingerprint;
         await saveUpdateState(_updateState);
       }
@@ -1427,7 +1429,10 @@ class _HomePageState extends State<HomePage>
       // reported one). A redirect/error page or truncated file
       // must never be installed, and must never exit the app.
       if (chunks.isEmpty) throw StateError('download was empty');
-      if (updateAssetSize > 0 && got != updateAssetSize) {
+      if (updateAssetSize <= 0) {
+        throw StateError('release reported no size — download it manually');
+      }
+      if (got != updateAssetSize) {
         throw StateError(
             'downloaded size $got does not match release size $updateAssetSize');
       }
