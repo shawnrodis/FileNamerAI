@@ -84,7 +84,7 @@ void main() {
 
     test('rotation keeps the file at or under the cap', () {
       // Pre-fill past the cap, then write: oldest lines drop.
-      final filler = List.generate(40000, (i) => 'old line $i padding')
+      final filler = List.generate(60000, (i) => 'old line $i padding')
           .join('\n');
       file.writeAsStringSync('$filler\n');
       expect(file.lengthSync(), greaterThan(diagnosticsMaxBytes));
