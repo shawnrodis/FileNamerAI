@@ -32,7 +32,10 @@
 // Windows, and bundle-swap + quarantine strip + rollback on macOS,
 // with manual reinstall as the fallback. AI OCR for image-only PDFs works via the Rust core
 // (Ollama vision model), with a Force AI OCR toggle in Settings.
-// Windows right-click menu
+// Diagnostics: rotating log in the app-support folder (Settings >
+// Diagnostics, on by default, Copy log / Open log) covering
+// startup, updates, rename batches, Ollama results, and quick
+// rename — basenames only, never file contents. Windows right-click menu
 // install/remove is implemented via per-user HKCU reg commands. File "Created" time is NOT exposed by Dart's FileStat
 // on all platforms, so the earliest-timestamp rule uses EXIF DateTimeOriginal
 // + file Modified here; on Windows that is usually the closest available
@@ -50,11 +53,13 @@ import 'package:crypto/crypto.dart' as crypto;
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/rendering.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import 'diagnostics.dart';
 import 'rust_bridge.dart';
 import 'updater.dart';
 
@@ -91,6 +96,10 @@ class Settings {
   bool forceOcr;
   bool appendDate;
   bool neverDates;
+  // Diagnostics log (Settings > Diagnostics): on by default so a
+  // problem can be diagnosed after the fact; Copy log / Open log
+  // live next to the toggle. See lib/diagnostics.dart.
+  bool diagnosticsLogging;
 
   Settings({
     this.ollamaUrl = 'http://localhost:11434',
@@ -107,6 +116,7 @@ class Settings {
     this.forceOcr = false,
     this.appendDate = true,
     this.neverDates = false,
+    this.diagnosticsLogging = true,
   });
 
   Map<String, dynamic> toJson() => {
@@ -124,6 +134,7 @@ class Settings {
         'forceOcr': forceOcr,
         'appendDate': appendDate,
         'neverDates': neverDates,
+        'diagnosticsLogging': diagnosticsLogging,
       };
 
   // Collision suffix styles, after 2026-11-12: "None" is gone. It let
@@ -151,6 +162,7 @@ class Settings {
         forceOcr: j['forceOcr'] as bool? ?? false,
         appendDate: j['appendDate'] as bool? ?? true,
         neverDates: j['neverDates'] as bool? ?? false,
+        diagnosticsLogging: j['diagnosticsLogging'] as bool? ?? true,
       );
 }
 
@@ -320,6 +332,33 @@ Future<void> saveSettings(Settings s) async {
   try {
     final f = await _settingsFile();
     await f.writeAsString(jsonEncode(s.toJson()));
+  } catch (_) {}
+}
+
+// -------------------------------------------------------- diagnostics
+//
+// One rotating log (lib/diagnostics.dart) in the app-support
+// folder next to the settings file, falling back to the temp
+// folder if app support is unavailable. Quick rename writes to
+// the same log. Logging never throws and never blocks renaming.
+
+final DiagnosticsLog diag = DiagnosticsLog();
+
+Future<File> _diagnosticsFile() async {
+  try {
+    final dir = await getApplicationSupportDirectory();
+    await dir.create(recursive: true);
+    return File(p.join(dir.path, 'filenamer_diagnostics.log'));
+  } catch (_) {
+    return File(p.join(
+        Directory.systemTemp.path, 'filenamer_diagnostics.log'));
+  }
+}
+
+Future<void> _initDiagnostics(Settings s) async {
+  try {
+    diag.init(await _diagnosticsFile(),
+        loggingEnabled: s.diagnosticsLogging);
   } catch (_) {}
 }
 
@@ -645,17 +684,14 @@ Future<List<String>> _coordinateFiles(List<String> files,
 // resolve_batch as the window; a rename never overwrites.
 Future<void> _quickRename(List<String> files) async {
   WidgetsFlutterBinding.ensureInitialized();
-  final logFile = File(p.join(
-      Directory.systemTemp.path, 'FileNamerAI-quick-rename.log'));
-  void log(String s) {
-    try {
-      logFile.writeAsStringSync('${DateTime.now()} $s\n',
-          mode: FileMode.append);
-    } catch (_) {}
-  }
+  // Same diagnostics log as the window (Settings toggle applies).
+  void log(String s) => diag.log('quick rename: $s');
 
   try {
     final settings = await loadSettings();
+    await _initDiagnostics(settings);
+    log('start v$appVersion on ${Platform.operatingSystem} '
+        '${Platform.operatingSystemVersion}, ${files.length} file(s)');
     final configJson = jsonEncode(settings.toJson());
     final items = files.map((f) => FileItem(File(f))).toList();
     for (final item in items) {
@@ -717,10 +753,11 @@ Future<void> _quickRename(List<String> files) async {
         log('rename failed: ${item.baseName} ($e)');
       }
     }
-    log('quick rename done: $renamed of ${items.length} renamed');
+    log('done: $renamed of ${items.length} renamed');
   } catch (e) {
-    log('quick rename failed: $e');
+    log('failed: $e');
   }
+  diag.flush();
 }
 
 Future<void> main(List<String> args) async {
@@ -837,6 +874,7 @@ class _HomePageState extends State<HomePage>
   bool _advancedExpanded = false;
   bool _capturing = false;
   String _shotStatus = '';
+  String _diagStatus = '';
 
   // The banner is silenced only for the exact asset the user
   // dismissed (persisted per fingerprint); Settings still offers
@@ -857,6 +895,11 @@ class _HomePageState extends State<HomePage>
     super.initState();
     _tabs = TabController(length: 2, vsync: this);
     loadSettings().then((s) async {
+      await _initDiagnostics(s);
+      diag.log('startup v$appVersion on ${Platform.operatingSystem} '
+          '${Platform.operatingSystemVersion}, '
+          '${widget.initialPaths.length} file(s) passed in');
+      diag.flush();
       if (!mounted) return;
       setState(() {
         settings = s;
@@ -882,6 +925,8 @@ class _HomePageState extends State<HomePage>
       settings = Settings();
       _settingsVersion++;
     });
+    diag.setEnabled(settings.diagnosticsLogging);
+    diag.log('settings reset to defaults');
     await _save();
     _setLog('Settings reset to defaults.');
   }
@@ -893,12 +938,17 @@ class _HomePageState extends State<HomePage>
     });
     try {
       final models = await RustBridge.checkModels(settings.ollamaUrl);
+      diag.log('ollama check ok: ${models.length} model(s) installed '
+          '(${models.join(', ')})');
+      diag.flush();
       setState(() {
         ollamaModels = models;
         ollamaStatus = 'Ollama running — ${models.length} model(s) installed';
         ollamaSetupLog = '';
       });
-    } catch (_) {
+    } catch (e) {
+      diag.log('ollama check failed: $e');
+      diag.flush();
       setState(() {
         ollamaStatus = 'Ollama not running / not installed';
         ollamaModels = [];
@@ -930,10 +980,14 @@ class _HomePageState extends State<HomePage>
     });
     try {
       final path = await RustBridge.downloadOllamaInstaller();
+      diag.log('ollama installer downloaded, launching');
+      diag.flush();
       await Process.start(path, []);
       setState(() => ollamaSetupLog =
           'Ollama installer launched — complete its steps, then come back and Check again.');
     } catch (e) {
+      diag.log('ollama installer download failed: $e');
+      diag.flush();
       setState(() => ollamaSetupLog = 'Download failed: $e');
     }
     setState(() => ollamaBusy = false);
@@ -946,9 +1000,13 @@ class _HomePageState extends State<HomePage>
     });
     try {
       await RustBridge.pullModel(settings.ollamaUrl, model);
+      diag.log('ollama pull ok: model $model');
+      diag.flush();
       setState(() => ollamaSetupLog = 'Pulled $model.');
       await _checkOllama();
     } catch (e) {
+      diag.log('ollama pull failed: model $model ($e)');
+      diag.flush();
       setState(() => ollamaSetupLog = 'Pull failed: $e');
     }
     setState(() => ollamaBusy = false);
@@ -1009,17 +1067,22 @@ class _HomePageState extends State<HomePage>
         item.proposeError = false;
       } else if (kind == 'document') {
         item.proposed = result['proposed'] as String? ?? '';
+        diag.log('ollama naming ok: model ${settings.model}, '
+            '${item.baseName}${reroll ? ' (re-roll)' : ''}');
         item.status = reroll ? 'Re-rolled' : 'AI named';
         item.source = item.status;
         item.proposeError = false;
       } else {
         item.proposed = item.stem;
+        diag.log('propose failed: ${item.baseName} '
+            '(${(result['error'] as String?) ?? kind})');
         item.status = (result['error'] as String?) ?? 'Naming failed';
         item.source = '';
         item.proposeError = true;
       }
     } catch (e) {
       item.proposed = item.stem;
+      diag.log('propose failed: ${item.baseName} ($e)');
       item.status = 'Error: $e';
       item.source = '';
       item.proposeError = true;
@@ -1050,6 +1113,9 @@ class _HomePageState extends State<HomePage>
         .length;
     final alreadyNamed = items.where((i) => i.alreadyCorrect).length;
     final errors = items.where((i) => i.proposeError).length;
+    diag.log('propose batch: ${items.length} file(s), $toRename to '
+        'rename, $alreadyNamed already named, $errors error(s)');
+    diag.flush();
     if (toRename == 0 && alreadyNamed > 0 && errors == 0) {
       _setLog(
           'No renames needed — all $alreadyNamed file(s) already correctly named.');
@@ -1134,11 +1200,16 @@ class _HomePageState extends State<HomePage>
           lastFailed = 1;
           renameDone = true;
         });
+        diag.log('rename blocked, target exists: ${item.baseName} '
+            '-> ${item.finalName}');
+        diag.flush();
         _setLog('Rename blocked: ${item.finalName} already exists.');
         setState(() => processing = false);
         return;
       }
       await item.file.rename(target);
+      diag.log('renamed: ${item.baseName} -> ${item.finalName}');
+      diag.flush();
       item.status = 'Renamed to ${item.finalName}';
       setState(() {
         lastRenamed = 1;
@@ -1147,6 +1218,8 @@ class _HomePageState extends State<HomePage>
       });
       _setLog('Done: 1 renamed • 0 failed.');
     } catch (e) {
+      diag.log('rename failed: ${item.baseName} ($e)');
+      diag.flush();
       item.status = 'Rename failed: $e';
       setState(() {
         lastRenamed = 0;
@@ -1218,15 +1291,19 @@ class _HomePageState extends State<HomePage>
               p.normalize(item.file.path).toLowerCase()) {
         item.status =
             'Rename blocked: ${item.finalName} already exists — fix the Final name and try again.';
+        diag.log('rename blocked, target exists: ${item.baseName} '
+            '-> ${item.finalName}');
         failed++;
         continue;
       }
       try {
         await item.file.rename(target);
         item.status = 'Renamed';
+        diag.log('renamed: ${item.baseName} -> ${item.finalName}');
         renamed++;
       } catch (e) {
         item.status = 'Rename failed: $e';
+        diag.log('rename failed: ${item.baseName} ($e)');
         failed++;
       }
     }
@@ -1236,6 +1313,9 @@ class _HomePageState extends State<HomePage>
       lastFailed = failed;
       renameDone = true;
     });
+    diag.log('rename batch done: $renamed renamed, $failed failed, '
+        '$skipped skipped');
+    diag.flush();
     _setLog('Done: $renamed renamed • $failed failed. (Skipped: $skipped.)'
         '${blockedDuplicates ? ' Duplicate final names were blocked, not overwritten.' : ''}');
   }
@@ -1339,6 +1419,9 @@ class _HomePageState extends State<HomePage>
           _updateState.installedFingerprint.isNotEmpty &&
           fingerprint != _updateState.installedFingerprint &&
           fingerprint == _updateState.dismissedFingerprint;
+      diag.log('update check: latest v$tag, running v$appVersion, '
+          '${newer ? 'newer version available' : patched ? 'patched build available' : dismissedPatch ? 'patched build available (dismissed)' : 'up to date'}');
+      diag.flush();
       setState(() {
         if (newer || patched || dismissedPatch) {
           _recordLatestAsset(tag, latest.asset, latest.expected);
@@ -1352,6 +1435,8 @@ class _HomePageState extends State<HomePage>
       });
     } catch (e) {
       final msg = e is StateError ? e.message : '$e';
+      diag.log('update check failed: $msg');
+      diag.flush();
       setState(() => updateStatus = 'Could not check for updates ($msg).');
     }
     setState(() => updateChecking = false);
@@ -1359,6 +1444,8 @@ class _HomePageState extends State<HomePage>
 
   Future<void> _dismissUpdate() async {
     if (updateFingerprint.isEmpty) return;
+    diag.log('update dismissed: v$updateTag build $updateFingerprint');
+    diag.flush();
     _updateState.dismissedFingerprint = updateFingerprint;
     await saveUpdateState(_updateState);
     setState(() => updateStatus =
@@ -1381,6 +1468,9 @@ class _HomePageState extends State<HomePage>
       final latest = await _fetchLatestRelease();
       final tag = latest.tag;
       if (updateVersionNewer(appVersion, tag)) {
+        diag.log('reinstall skipped: latest v$tag is older than '
+            'running v$appVersion');
+        diag.flush();
         setState(() => updateStatus =
             'Latest release is v$tag, older than your v$appVersion — reinstall skipped so it cannot downgrade you.');
       } else {
@@ -1397,6 +1487,8 @@ class _HomePageState extends State<HomePage>
       }
     } catch (e) {
       final msg = e is StateError ? e.message : '$e';
+      diag.log('reinstall prepare failed: $msg');
+      diag.flush();
       setState(() => updateStatus = 'Could not prepare reinstall ($msg).');
     }
     setState(() => updateChecking = false);
@@ -1449,6 +1541,9 @@ class _HomePageState extends State<HomePage>
       }
       final dest = File(p.join(Directory.systemTemp.path, updateAssetName));
       await dest.writeAsBytes(chunks);
+      diag.log('update download verified: $updateAssetName '
+          '($got bytes, SHA-256 ok), installing v$updateTag');
+      diag.flush();
       // Record what is about to be installed; the installer helper
       // promotes this pending marker only on success (see the
       // update-state comment above loadUpdateState).
@@ -1465,6 +1560,8 @@ class _HomePageState extends State<HomePage>
       }
     } catch (e) {
       final msg = e is StateError ? e.message : '$e';
+      diag.log('update download/install failed: $msg');
+      diag.flush();
       setState(() {
         updateDownloading = false;
         updateStage = null;
@@ -1510,6 +1607,9 @@ class _HomePageState extends State<HomePage>
               'Installing — File Namer AI will quit, update silently, and relaunch…';
           updateStatus = updateStage!;
         });
+        diag.log('update install: silent Windows installer handed '
+            'off, quitting to install and relaunch');
+        diag.flush();
         await Process.start('cmd', ['/C', bat.path],
             mode: ProcessStartMode.detached);
         exit(0);
@@ -1524,6 +1624,8 @@ class _HomePageState extends State<HomePage>
       updateStatus =
           'Downloaded ${updateAssetName} — launching the installer manually; complete its steps to update.';
     });
+    diag.log('update install: falling back to manual installer');
+    diag.flush();
     try {
       await Process.start(installer.path, [],
           mode: ProcessStartMode.detached);
@@ -1646,6 +1748,9 @@ class _HomePageState extends State<HomePage>
             'Installing — File Namer AI will quit, update, and relaunch…';
         updateStatus = updateStage!;
       });
+      diag.log('update install: macOS bundle swap handed off, '
+          'quitting to install and relaunch');
+      diag.flush();
       await Process.start(
         '/bin/sh',
         [
@@ -1665,6 +1770,8 @@ class _HomePageState extends State<HomePage>
       exit(0);
     } catch (e) {
       final msg = e is StateError ? e.message : '$e';
+      diag.log('update install failed (macOS staging): $msg');
+      diag.flush();
       // Manual fallback: keep the downloaded .dmg, drop the
       // pending marker so the update is offered again if the
       // manual install does not happen, and keep running.
@@ -1712,6 +1819,42 @@ class _HomePageState extends State<HomePage>
         await Process.start('xdg-open', [url]);
       }
     } catch (_) {}
+  }
+
+  Future<void> _copyDiagnosticsLog() async {
+    try {
+      final text = diag.readAll();
+      if (text.isEmpty) {
+        setState(() => _diagStatus = 'Log is empty — nothing to copy yet.');
+        return;
+      }
+      await Clipboard.setData(ClipboardData(text: text));
+      setState(() => _diagStatus =
+          'Log copied (${text.length} characters). Paste it wherever it was asked for.');
+    } catch (e) {
+      setState(() => _diagStatus = 'Could not copy log: $e');
+    }
+  }
+
+  Future<void> _openDiagnosticsLog() async {
+    try {
+      diag.flush();
+      final file = File(diag.path);
+      if (!await file.exists()) {
+        await file.parent.create(recursive: true);
+        await file.writeAsString('');
+      }
+      if (Platform.isWindows) {
+        await Process.start('cmd', ['/c', 'start', '', diag.path]);
+      } else if (Platform.isMacOS) {
+        await Process.start('open', [diag.path]);
+      } else {
+        await Process.start('xdg-open', [diag.path]);
+      }
+      setState(() => _diagStatus = 'Opened ${diag.path}');
+    } catch (e) {
+      setState(() => _diagStatus = 'Could not open log: $e');
+    }
   }
 
   Future<void> _checkMenu() async {
@@ -2615,7 +2758,37 @@ class _HomePageState extends State<HomePage>
         style: TextStyle(color: Colors.grey),
       ),
       const SizedBox(height: 16),
-      // (g) Screenshots.
+      // (g) Diagnostics log.
+      const Text('Diagnostics',
+          style: TextStyle(fontWeight: FontWeight.bold)),
+      CheckboxListTile(
+        title: const Text('Enable diagnostics logging'),
+        subtitle: const Text(
+            'Keeps a small rotating log (startup, updates, rename results, Ollama results — file names only, never file contents) so problems can be diagnosed after the fact.'),
+        value: settings.diagnosticsLogging,
+        onChanged: (v) {
+          if (v == null) return;
+          setState(() => settings.diagnosticsLogging = v);
+          diag.setEnabled(v);
+          _save();
+        },
+      ),
+      if (diag.path.isNotEmpty) Text('Log file: ${diag.path}'),
+      Wrap(spacing: 8, children: [
+        ElevatedButton.icon(
+          onPressed: _copyDiagnosticsLog,
+          icon: const Icon(Icons.content_copy),
+          label: const Text('Copy log'),
+        ),
+        ElevatedButton.icon(
+          onPressed: _openDiagnosticsLog,
+          icon: const Icon(Icons.description),
+          label: const Text('Open log'),
+        ),
+      ]),
+      if (_diagStatus.isNotEmpty) Text(_diagStatus),
+      const SizedBox(height: 16),
+      // (h) Screenshots.
       const Text('Screenshots',
           style: TextStyle(fontWeight: FontWeight.bold)),
       const Text(

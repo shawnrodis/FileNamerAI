@@ -30,13 +30,14 @@ jobs:
           if (Test-Path $mainCpp) {
             (Get-Content $mainCpp -Raw) -replace 'filenamer_ai_flutter', 'File Namer AI' | Set-Content $mainCpp
           }
-      - name: Run updater unit tests
+      - name: Run unit tests
         run: |
           Copy-Item -Force test/updater_test.dart app/test/updater_test.dart
+          Copy-Item -Force test/diagnostics_test.dart app/test/diagnostics_test.dart
           Remove-Item -Force -ErrorAction SilentlyContinue app/test/widget_test.dart
           cd app
           flutter pub get
-          flutter test test/updater_test.dart
+          flutter test test/updater_test.dart test/diagnostics_test.dart
       - name: Build Windows release
         run: |
           cd app
