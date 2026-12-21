@@ -133,7 +133,7 @@ jobs:
               if 'applicationIconImage' not in t:
                   import re
                   t, n = re.subn(r'(applicationDidFinishLaunching[^\{]*\{)',
-                                 r'\1\n    NSApp.applicationIconImage = nil', t, count=1)
+                                 r'\1\n    NSLog("icon-diag: appearance=%@ runtime_override=%@ (bundle adaptive icon owns the Dock)", NSApp.effectiveAppearance.name.rawValue, NSApp.applicationIconImage != nil ? "true" : "false")\n    NSApp.applicationIconImage = nil', t, count=1)
                   print('AppDelegate patch applied:', n)
                   delegate.write_text(t)
                   print('AppDelegate dock icon override cleared')
