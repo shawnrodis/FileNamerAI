@@ -46,6 +46,13 @@ jobs:
       - name: Copy Rust core DLL into the Release folder
         run: |
           Copy-Item -Force rust/target/release/filenamer_core.dll app/build/windows/x64/runner/Release/
+          # Cache-busting icon file beside the exe: shortcuts and the
+          # right-click menu point at this newly-named .ico instead of
+          # the exe, so Windows does not keep showing the old cached
+          # icon for the same exe path. Lands in the zip and, via the
+          # NSIS staging copy, in the installer too.
+          Copy-Item -Force assets/FileNamerAI.ico app/build/windows/x64/runner/Release/FileNamerAI-v2.ico
+          if (-not (Test-Path 'app/build/windows/x64/runner/Release/FileNamerAI-v2.ico')) { throw 'FileNamerAI-v2.ico missing from Release folder' }
           if (-not (Test-Path 'app/build/windows/x64/runner/Release/filenamer_core.dll')) { throw 'filenamer_core.dll missing — Rust core build failed, do not ship a pure-Dart build' }
           Get-ChildItem app/build/windows/x64/runner/Release/
       - name: Zip the Release folder (exe alone will not run)

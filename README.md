@@ -74,6 +74,11 @@ no file data.
 
 ## Updates
 
+Patch (2026-12-21): new app icon, matching the rest of my apps —
+on the Windows exe, installer, shortcuts, and right-click menu,
+and in the Mac app. Same v1.4.12, rebuilt in place; the in-app
+update check offers it as a patched build.
+
 New in v1.4.12: the app checks for updates on opening and shows a
 banner when a newer version, or a same-version patched build, is
 available. **Update now** downloads the release, verifies its name,

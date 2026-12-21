@@ -31,7 +31,8 @@
 # Pattern mirrors the egui release-mac.yml on egui-legacy and the
 # Tuya Flutter Mac workflow: universal Rust core dylib (arm64 +
 # x86_64, lipo'd), Flutter macOS app, dylib copied into
-# .app/Contents/Frameworks, icon regenerated from assets/icon.png,
+# .app/Contents/Frameworks, icon regenerated from the padded
+# assets/icon-mac.png,
 # ad-hoc codesign, hdiutil DMG, gh release upload.
 
 name: Build macOS
@@ -71,7 +72,9 @@ jobs:
           flutter create --platforms=macos --project-name filenamer_ai_flutter app
           cp -R lib/* app/lib/
           cp pubspec.yaml app/pubspec.yaml
-          # Regenerate the macOS app icon from the repo's icon.png:
+          # Regenerate the macOS app icon from the padded icon-mac.png
+          # (transparent margin, so it sits at the same visual size as
+          # other Dock icons instead of full-bleed):
           # read each appiconset entry's size x scale from
           # Contents.json and sips the PNG to exactly that size
           # (same upscaling approach the egui Mac workflow used).
@@ -84,9 +87,9 @@ jobs:
               scale = float(img['scale'].replace('x', ''))
               px = int(size * scale)
               fn = appiconset / img['filename']
-              subprocess.run(['sips', '-z', str(px), str(px), 'assets/icon.png', '--out', str(fn)],
+              subprocess.run(['sips', '-z', str(px), str(px), 'assets/icon-mac.png', '--out', str(fn)],
                              check=True, stdout=subprocess.DEVNULL)
-          print('app icon regenerated from assets/icon.png')
+          print('app icon regenerated from assets/icon-mac.png')
           PYEOF
           # Window title: flutter create names the native window after the
           # project (filenamer_ai_flutter) — same class of bug as the

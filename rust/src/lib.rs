@@ -1110,9 +1110,25 @@ fn run_reg(args: &[&str]) -> Result<String, String> {
 }
 
 
+/// Icon for the right-click menu: the FileNamerAI-v2.ico installed
+/// beside the exe (new unified icon, 2026-12-21 patch), not the exe
+/// itself. A newly-named icon file busts the Windows shell icon
+/// cache, which otherwise keeps showing the old icon for the same
+/// exe path. Falls back to the exe when the .ico is not there
+/// (e.g. a bare exe copied somewhere on its own).
+fn menu_icon_path(exe_s: &str) -> String {
+    if let Some(dir) = Path::new(exe_s).parent() {
+        let ico = dir.join("FileNamerAI-v2.ico");
+        if ico.exists() {
+            return ico.to_string_lossy().into_owned();
+        }
+    }
+    exe_s.to_string()
+}
+
 fn install_verb(key: &str, label: &str, exe_s: &str, extra_arg: &str) -> Result<(), String> {
     run_reg(&["add", key, "/ve", "/d", label, "/f"])?;
-    run_reg(&["add", key, "/v", "Icon", "/d", exe_s, "/f"])?;
+    run_reg(&["add", key, "/v", "Icon", "/d", &menu_icon_path(exe_s), "/f"])?;
     run_reg(&["add", key, "/v", "MultiSelectModel", "/d", "Player", "/f"])?;
     let cmd_key = format!("{key}\\command");
     let cmd = format!("\"{exe_s}\" {extra_arg}\"%1\"");
@@ -1144,6 +1160,15 @@ fn ensure_multiselect() {
     let _ = run_reg(&[
         "add", MENU_KEY, "/v", "MultiSelectModel", "/d", "Player", "/f",
     ]);
+    // Point both verbs at the new icon file (2026-12-21 icon patch)
+    // so existing installs drop the shell-cached old icon.
+    if let Ok(exe) = std::env::current_exe() {
+        let icon = menu_icon_path(&exe.to_string_lossy());
+        let _ = run_reg(&["add", MENU_KEY, "/v", "Icon", "/d", &icon, "/f"]);
+        if run_reg(&["query", QUICK_MENU_KEY]).is_ok() {
+            let _ = run_reg(&["add", QUICK_MENU_KEY, "/v", "Icon", "/d", &icon, "/f"]);
+        }
+    }
     // Existing installs predate Quick rename: add its verb too.
     if run_reg(&["query", QUICK_MENU_KEY]).is_err() {
         if let Ok(exe) = std::env::current_exe() {
