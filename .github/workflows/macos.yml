@@ -134,6 +134,17 @@ jobs:
                   import re
                   t, n = re.subn(r'(applicationDidFinishLaunching[^\{]*\{)',
                                  r'\1\n    NSLog("icon-diag: appearance=%@ runtime_override=%@ (bundle adaptive icon owns the Dock)", NSApp.effectiveAppearance.name.rawValue, NSApp.applicationIconImage != nil ? "true" : "false")\n    NSApp.applicationIconImage = nil', t, count=1)
+                  if n == 0:
+                      # Template has no applicationDidFinishLaunching;
+                      # add one inside the AppDelegate class.
+                      method = ('\n  override func applicationDidFinishLaunching(_ notification: Notification) {'
+                                '\n    super.applicationDidFinishLaunching(notification)'
+                                '\n    NSLog("icon-diag: appearance=%@ runtime_override=%@ (bundle adaptive icon owns the Dock)", NSApp.effectiveAppearance.name.rawValue, NSApp.applicationIconImage != nil ? "true" : "false")'
+                                '\n    NSApp.applicationIconImage = nil'
+                                '\n  }\n')
+                      idx = t.rstrip().rfind('}')
+                      t = t.rstrip()[:idx] + method + '}\n'
+                      n = 1
                   print('AppDelegate patch applied:', n)
                   delegate.write_text(t)
                   print('AppDelegate dock icon override cleared')
