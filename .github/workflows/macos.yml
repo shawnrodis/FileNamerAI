@@ -131,8 +131,10 @@ jobs:
           if delegate.exists():
               t = delegate.read_text()
               if 'applicationIconImage' not in t:
-                  t = t.replace('super.applicationDidFinishLaunching(notification)',
-                                'super.applicationDidFinishLaunching(notification)\n    NSApp.applicationIconImage = nil', 1)
+                  import re
+                  t, n = re.subn(r'(applicationDidFinishLaunching[^\{]*\{)',
+                                 r'\1\n    NSApp.applicationIconImage = nil', t, count=1)
+                  print('AppDelegate patch applied:', n)
                   delegate.write_text(t)
                   print('AppDelegate dock icon override cleared')
           else:
