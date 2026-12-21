@@ -1,7 +1,7 @@
 # File Namer AI
 
 <p align="center">
-  <img src="assets/icon.png" alt="File Namer AI app icon" width="120">
+  <img src="assets/icon2.png" alt="File Namer AI app icon" width="120">
 </p>
 
 Right-click a file, or drag files onto the app, and get sensible names
@@ -73,6 +73,14 @@ installer or disk image if you choose to update. That request carries
 no file data.
 
 ## Updates
+
+Patch (2026-12-21): icon corners fixed on Windows — the new
+icon's rounded corners now have transparent corners instead of
+flat grey squares on the exe, installer, shortcuts, and
+right-click menu, which now point at a new FileNamerAI-v3.ico
+so Windows drops the cached icon. The Mac icon was already
+padded and masked correctly, so the DMG is unchanged. Same
+v1.4.12, Windows downloads rebuilt in place.
 
 Patch (2026-12-21): new app icon, matching the rest of my apps —
 on the Windows exe, installer, shortcuts, and right-click menu,
