@@ -123,6 +123,20 @@ jobs:
                   print('MainFlutterWindow.swift: title already set or pattern missing')
           else:
               print('MainFlutterWindow.swift not found, skipping')
+          # Dock icon: never pin a static runtime icon over the
+          # bundle's adaptive Tahoe icon (Assets.car light/dark/
+          # tinted); clear any applicationIconImage override at
+          # launch so the Dock follows the system appearance.
+          delegate = runner / 'AppDelegate.swift'
+          if delegate.exists():
+              t = delegate.read_text()
+              if 'applicationIconImage' not in t:
+                  t = t.replace('super.applicationDidFinishLaunching(notification)',
+                                'super.applicationDidFinishLaunching(notification)\n    NSApp.applicationIconImage = nil', 1)
+                  delegate.write_text(t)
+                  print('AppDelegate dock icon override cleared')
+          else:
+              print('AppDelegate.swift not found, skipping')
           plist = runner / 'Info.plist'
           if plist.exists():
               with open(plist, 'rb') as f:
