@@ -164,6 +164,32 @@ jobs:
           flutter build macos --release
           cp ../dist/libfilenamer_core.dylib build/macos/Build/Products/Release/filenamer_ai_flutter.app/Contents/Frameworks/
           ls build/macos/Build/Products/Release/filenamer_ai_flutter.app/Contents/Frameworks/
+      - name: Adaptive Tahoe icon (Assets.car)
+        run: |
+          # Compile assets/AppIcon.icon (light/dark/tinted) to
+          # Assets.car when actool 26+ is available; the Flutter
+          # appiconset icns stays the pre-Tahoe fallback.
+          APP="app/build/macos/Build/Products/Release/filenamer_ai_flutter.app"
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$XCODE" ]; then export DEVELOPER_DIR="$XCODE/Contents/Developer"; fi
+          echo "actool: $(xcrun actool --version 2>/dev/null || echo none)"
+          ACTOOL_VER=$(xcrun actool --version 2>/dev/null | grep -oE '[0-9]+' | head -1)
+          if [ "${ACTOOL_VER:-0}" -ge 26 ]; then
+            mkdir -p dist/iconcar
+            xcrun actool assets/AppIcon.icon --compile dist/iconcar \
+              --app-icon AppIcon --include-all-app-icons \
+              --enable-on-demand-resources NO --development-region en \
+              --target-device mac --minimum-deployment-target 26.0 \
+              --platform macosx \
+              --output-partial-info-plist dist/iconcar/partial.plist
+            cp dist/iconcar/Assets.car "$APP/Contents/Resources/Assets.car"
+            plutil -replace CFBundleIconName -string AppIcon "$APP/Contents/Info.plist"
+            xcrun --sdk macosx assetutil --info "$APP/Contents/Resources/Assets.car" | grep -i -A2 appearance || true
+            echo "adaptive Assets.car installed"
+          else
+            echo "::warning::actool 26+ unavailable; shipping icns fallback only"
+          fi
       - name: Ad-hoc codesign (deliberately unsigned)
         run: |
           mv app/build/macos/Build/Products/Release/filenamer_ai_flutter.app dist/FileNamerAI.app
