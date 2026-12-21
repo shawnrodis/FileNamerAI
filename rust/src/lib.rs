@@ -1110,15 +1110,15 @@ fn run_reg(args: &[&str]) -> Result<String, String> {
 }
 
 
-/// Icon for the right-click menu: the FileNamerAI-v3.ico installed
-/// beside the exe (new unified icon, 2026-12-21 patch), not the exe
-/// itself. A newly-named icon file busts the Windows shell icon
+/// Icon for the right-click menu: the FileNamerAI-v4.ico installed
+/// beside the exe (backgroundless Windows icon, 2026-12-21 patch),
+/// not the exe itself. A newly-named icon file busts the Windows shell icon
 /// cache, which otherwise keeps showing the old icon for the same
 /// exe path. Falls back to the exe when the .ico is not there
 /// (e.g. a bare exe copied somewhere on its own).
 fn menu_icon_path(exe_s: &str) -> String {
     if let Some(dir) = Path::new(exe_s).parent() {
-        let ico = dir.join("FileNamerAI-v3.ico");
+        let ico = dir.join("FileNamerAI-v4.ico");
         if ico.exists() {
             return ico.to_string_lossy().into_owned();
         }

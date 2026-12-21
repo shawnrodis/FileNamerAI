@@ -21,8 +21,8 @@ jobs:
           flutter create --platforms=windows --project-name filenamer_ai_flutter app
           Copy-Item -Force -Recurse lib/* app/lib/
           Copy-Item -Force pubspec.yaml app/pubspec.yaml
-          if (Test-Path assets/FileNamerAI2.ico) {
-            Copy-Item -Force assets/FileNamerAI2.ico app/windows/runner/resources/app_icon.ico
+          if (Test-Path assets/FileNamerAI3.ico) {
+            Copy-Item -Force assets/FileNamerAI3.ico app/windows/runner/resources/app_icon.ico
           }
           # Window title: flutter create names the native window after the
           # project (filenamer_ai_flutter) — replace it with the app name.
@@ -51,8 +51,8 @@ jobs:
           # the exe, so Windows does not keep showing the old cached
           # icon for the same exe path. Lands in the zip and, via the
           # NSIS staging copy, in the installer too.
-          Copy-Item -Force assets/FileNamerAI2.ico app/build/windows/x64/runner/Release/FileNamerAI-v3.ico
-          if (-not (Test-Path 'app/build/windows/x64/runner/Release/FileNamerAI-v3.ico')) { throw 'FileNamerAI-v3.ico missing from Release folder' }
+          Copy-Item -Force assets/FileNamerAI3.ico app/build/windows/x64/runner/Release/FileNamerAI-v4.ico
+          if (-not (Test-Path 'app/build/windows/x64/runner/Release/FileNamerAI-v4.ico')) { throw 'FileNamerAI-v4.ico missing from Release folder' }
           if (-not (Test-Path 'app/build/windows/x64/runner/Release/filenamer_core.dll')) { throw 'filenamer_core.dll missing — Rust core build failed, do not ship a pure-Dart build' }
           Get-ChildItem app/build/windows/x64/runner/Release/
       - name: Zip the Release folder (exe alone will not run)

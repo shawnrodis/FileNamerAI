@@ -22,9 +22,10 @@ ShowInstDetails show
 !include "LogicLib.nsh"
 !include "Sections.nsh"
 !define MUI_ABORTWARNING
-; New unified icon (2026-12-21 patch) on the installer/uninstaller.
-!define MUI_ICON "..\assets\FileNamerAI2.ico"
-!define MUI_UNICON "..\assets\FileNamerAI2.ico"
+; Backgroundless Windows icon (2026-12-21 patch) on the
+; installer/uninstaller.
+!define MUI_ICON "..\assets\FileNamerAI3.ico"
+!define MUI_UNICON "..\assets\FileNamerAI3.ico"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_COMPONENTS
@@ -45,8 +46,9 @@ Section "File Namer AI" SecApp
   Delete "$INSTDIR\FileNamerAI.exe"
   ; All files from the Flutter Windows Release folder, including data/.
   File /r "staging\*.*"
-  ; Drop the previous icon file (grey square corners); shortcuts
-  ; and the right-click menu now point at FileNamerAI-v3.ico.
+  ; Drop the previous icon files; shortcuts and the right-click
+  ; menu now point at the backgroundless FileNamerAI-v4.ico.
+  Delete "$INSTDIR\FileNamerAI-v3.ico"
   Delete "$INSTDIR\FileNamerAI-v2.ico"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
@@ -55,11 +57,11 @@ Section "File Namer AI" SecApp
   ; and the "%1" command. The app itself also manages this verb from
   ; its Settings > Right-click menu section.
   WriteRegStr HKCU "Software\Classes\*\shell\FileNamerAI" "" "Rename with File Namer AI"
-  WriteRegStr HKCU "Software\Classes\*\shell\FileNamerAI" "Icon" "$INSTDIR\FileNamerAI-v3.ico"
+  WriteRegStr HKCU "Software\Classes\*\shell\FileNamerAI" "Icon" "$INSTDIR\FileNamerAI-v4.ico"
   WriteRegStr HKCU "Software\Classes\*\shell\FileNamerAI" "MultiSelectModel" "Player"
   WriteRegStr HKCU "Software\Classes\*\shell\FileNamerAI\command" "" '"$INSTDIR\filenamer_ai_flutter.exe" "%1"'
   WriteRegStr HKCU "Software\Classes\*\shell\FileNamerAIQuick" "" "Quick rename with File Namer AI"
-  WriteRegStr HKCU "Software\Classes\*\shell\FileNamerAIQuick" "Icon" "$INSTDIR\FileNamerAI-v3.ico"
+  WriteRegStr HKCU "Software\Classes\*\shell\FileNamerAIQuick" "Icon" "$INSTDIR\FileNamerAI-v4.ico"
   WriteRegStr HKCU "Software\Classes\*\shell\FileNamerAIQuick" "MultiSelectModel" "Player"
   WriteRegStr HKCU "Software\Classes\*\shell\FileNamerAIQuick\command" "" '"$INSTDIR\filenamer_ai_flutter.exe" --quick-rename "%1"'
 
@@ -69,17 +71,17 @@ Section "File Namer AI" SecApp
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\FileNamerAI" "Publisher" "${APP_PUBLISHER}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\FileNamerAI" "URLInfoAbout" "${APP_URL}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\FileNamerAI" "UninstallString" "$\"$INSTDIR\Uninstall.exe$\""
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\FileNamerAI" "DisplayIcon" "$INSTDIR\FileNamerAI-v3.ico"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\FileNamerAI" "DisplayIcon" "$INSTDIR\FileNamerAI-v4.ico"
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\FileNamerAI" "EstimatedSize" 21500
 
   ; Start Menu shortcuts (per-user).
   CreateDirectory "$SMPROGRAMS\File Namer AI"
-  CreateShortcut "$SMPROGRAMS\File Namer AI\File Namer AI.lnk" "$INSTDIR\filenamer_ai_flutter.exe" "" "$INSTDIR\FileNamerAI-v3.ico" 0
+  CreateShortcut "$SMPROGRAMS\File Namer AI\File Namer AI.lnk" "$INSTDIR\filenamer_ai_flutter.exe" "" "$INSTDIR\FileNamerAI-v4.ico" 0
   CreateShortcut "$SMPROGRAMS\File Namer AI\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
 SectionEnd
 
 Section "Desktop Icon" SecDesktop
-  CreateShortcut "$DESKTOP\File Namer AI.lnk" "$INSTDIR\filenamer_ai_flutter.exe" "" "$INSTDIR\FileNamerAI-v3.ico" 0
+  CreateShortcut "$DESKTOP\File Namer AI.lnk" "$INSTDIR\filenamer_ai_flutter.exe" "" "$INSTDIR\FileNamerAI-v4.ico" 0
 SectionEnd
 
 ; Silent installs are the in-app auto-update (v1.4.12: the app
@@ -104,6 +106,7 @@ Section "Uninstall"
   ; Flutter version before the install-section delete above existed.
   Delete "$INSTDIR\FileNamerAI.exe"
   Delete "$INSTDIR\filenamer_ai_flutter.exe"
+  Delete "$INSTDIR\FileNamerAI-v4.ico"
   Delete "$INSTDIR\FileNamerAI-v3.ico"
   Delete "$INSTDIR\FileNamerAI-v2.ico"
   Delete "$INSTDIR\filenamer_core.dll"

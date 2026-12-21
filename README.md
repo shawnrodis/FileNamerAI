@@ -74,6 +74,13 @@ no file data.
 
 ## Updates
 
+Patch (2026-12-21): Windows icon is now backgroundless — just
+the artwork, no dark square behind it, on the exe, installer,
+shortcuts, and right-click menu, which now point at a new
+FileNamerAI-v4.ico so Windows drops the cached icon. The Mac
+icon keeps its near-black padded background, so the DMG is
+unchanged. Same v1.4.12, Windows downloads rebuilt in place.
+
 Patch (2026-12-21): icon corners fixed on Windows — the new
 icon's rounded corners now have transparent corners instead of
 flat grey squares on the exe, installer, shortcuts, and
