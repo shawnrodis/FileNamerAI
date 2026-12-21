@@ -1,7 +1,7 @@
 # File Namer AI
 
 <p align="center">
-  <img src="assets/icon2.png" alt="File Namer AI app icon" width="120">
+  <img src="assets/icon-readme.png" alt="File Namer AI app icon" width="120">
 </p>
 
 Right-click a file, or drag files onto the app, and get sensible names
