@@ -73,6 +73,18 @@ import 'updater.dart';
 // this is one of them.
 const String appVersion = '1.4.12';
 
+// Blue/purple card theme (2026-12-21), matching Utility Closet:
+// deep navy surfaces, cyan accent, purple secondary, grouped
+// cards, pill switches.
+const Color accentCyan = Color(0xFF22B8E6);
+const Color accentPurple = Color(0xFF8B5CF6);
+const Color navyBg = Color(0xFF0A101D);
+const Color navySidebar = Color(0xFF0D1526);
+const Color navyCard = Color(0xFF16233A);
+const Color navyCardBorder = Color(0xFF263A59);
+const Color navyText = Color(0xFFE8EEF7);
+const Color navyMuted = Color(0xFF9FB0C3);
+
 class Settings {
   String ollamaUrl;
   String model;
@@ -805,6 +817,131 @@ Future<void> main(List<String> args) async {
   runApp(FileNamerApp(initialPaths: files));
 }
 
+ThemeData _blueCardTheme() {
+  final scheme = ColorScheme.fromSeed(
+    seedColor: accentCyan,
+    brightness: Brightness.dark,
+  ).copyWith(
+    primary: accentCyan,
+    secondary: accentPurple,
+    surface: navyCard,
+    onSurface: navyText,
+    surfaceContainerLowest: navyBg,
+    surfaceContainerLow: navySidebar,
+    surfaceContainer: navyCard,
+    surfaceContainerHigh: const Color(0xFF1C2C47),
+    outline: navyCardBorder,
+    outlineVariant: navyCardBorder,
+  );
+  final inputBorder = OutlineInputBorder(
+    borderRadius: BorderRadius.circular(10),
+    borderSide: const BorderSide(color: navyCardBorder),
+  );
+  return ThemeData(
+    colorScheme: scheme,
+    useMaterial3: true,
+    scaffoldBackgroundColor: navyBg,
+    canvasColor: navyBg,
+    appBarTheme: const AppBarTheme(
+      backgroundColor: navySidebar,
+      foregroundColor: navyText,
+      elevation: 0,
+      surfaceTintColor: Colors.transparent,
+    ),
+    tabBarTheme: const TabBarThemeData(
+      labelColor: accentCyan,
+      unselectedLabelColor: navyMuted,
+      indicatorColor: accentCyan,
+      dividerColor: navyCardBorder,
+    ),
+    cardTheme: CardThemeData(
+      color: navyCard,
+      elevation: 0,
+      margin: EdgeInsets.zero,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: const BorderSide(color: navyCardBorder),
+      ),
+    ),
+    switchTheme: SwitchThemeData(
+      thumbColor: WidgetStateProperty.all(Colors.white),
+      trackColor: WidgetStateProperty.resolveWith((states) =>
+          states.contains(WidgetState.selected)
+              ? accentCyan
+              : const Color(0xFF2A3A55)),
+      trackOutlineColor: WidgetStateProperty.resolveWith((states) =>
+          states.contains(WidgetState.selected)
+              ? accentCyan
+              : navyCardBorder),
+    ),
+    elevatedButtonTheme: ElevatedButtonThemeData(
+      style: ElevatedButton.styleFrom(
+        backgroundColor: const Color(0xFF1B2E4D),
+        foregroundColor: accentCyan,
+        disabledBackgroundColor: const Color(0xFF14213A),
+        disabledForegroundColor: navyMuted,
+        elevation: 0,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(999),
+          side: const BorderSide(color: navyCardBorder),
+        ),
+      ),
+    ),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(foregroundColor: accentCyan),
+    ),
+    dividerTheme: const DividerThemeData(color: navyCardBorder),
+    inputDecorationTheme: InputDecorationTheme(
+      filled: true,
+      fillColor: navySidebar,
+      labelStyle: const TextStyle(color: navyMuted),
+      border: inputBorder,
+      enabledBorder: inputBorder,
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(10),
+        borderSide: const BorderSide(color: accentCyan),
+      ),
+    ),
+    dropdownMenuTheme: const DropdownMenuThemeData(
+      menuStyle: MenuStyle(
+        backgroundColor: WidgetStatePropertyAll(navyCard),
+      ),
+    ),
+    expansionTileTheme: const ExpansionTileThemeData(
+      iconColor: accentCyan,
+      collapsedIconColor: navyMuted,
+      textColor: navyText,
+      collapsedTextColor: navyText,
+      shape: Border(),
+      collapsedShape: Border(),
+    ),
+    listTileTheme: const ListTileThemeData(
+      textColor: navyText,
+      iconColor: accentCyan,
+      contentPadding: EdgeInsets.zero,
+    ),
+    dataTableTheme: DataTableThemeData(
+      headingRowColor: WidgetStateProperty.all(navySidebar),
+      headingTextStyle: const TextStyle(
+          color: accentCyan, fontWeight: FontWeight.bold),
+      dataTextStyle: const TextStyle(color: navyText),
+      dividerThickness: 1,
+    ),
+    dialogTheme: DialogThemeData(
+      backgroundColor: navyCard,
+      shape:
+          RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+    ),
+    progressIndicatorTheme:
+        const ProgressIndicatorThemeData(color: accentCyan),
+    textTheme: const TextTheme(
+      bodyMedium: TextStyle(color: navyText),
+      bodySmall: TextStyle(color: navyMuted),
+      titleMedium: TextStyle(color: navyText),
+    ),
+  );
+}
+
 class FileNamerApp extends StatelessWidget {
   final List<String> initialPaths;
   const FileNamerApp({super.key, this.initialPaths = const []});
@@ -813,16 +950,9 @@ class FileNamerApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'File Namer AI',
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: Colors.teal),
-        useMaterial3: true,
-      ),
-      darkTheme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-            seedColor: Colors.teal, brightness: Brightness.dark),
-        useMaterial3: true,
-      ),
-      themeMode: ThemeMode.system,
+      theme: _blueCardTheme(),
+      darkTheme: _blueCardTheme(),
+      themeMode: ThemeMode.dark,
       home: HomePage(initialPaths: initialPaths),
     );
   }
@@ -2164,8 +2294,13 @@ class _HomePageState extends State<HomePage>
             height: 110,
             width: double.infinity,
             decoration: BoxDecoration(
-              border: Border.all(color: Colors.teal, width: 2),
-              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: accentPurple, width: 2),
+              borderRadius: BorderRadius.circular(14),
+              gradient: const LinearGradient(
+                colors: [Color(0xFF12263F), Color(0xFF1B1B3A)],
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+              ),
             ),
             child: const Center(
               child: Text(
@@ -2232,7 +2367,7 @@ class _HomePageState extends State<HomePage>
       Container(
         width: double.infinity,
         padding: const EdgeInsets.all(12),
-        color: Colors.teal.withOpacity(0.1),
+        color: navySidebar,
         child: Text(processing
             ? 'Working on… $log'
             : renameDone
@@ -2246,13 +2381,16 @@ class _HomePageState extends State<HomePage>
     final extLabel = item.ext.isEmpty ? '' : '.${item.ext}';
     return SingleChildScrollView(
       padding: const EdgeInsets.all(16),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Text('File: ${item.baseName}',
             style: const TextStyle(fontWeight: FontWeight.bold)),
         const SizedBox(height: 12),
         if (item.alreadyCorrect)
           Text('✓ Already correctly named as ${item.finalName}',
-              style: const TextStyle(color: Colors.green)),
+              style: const TextStyle(color: Color(0xFF34D399))),
         if (item.source.isNotEmpty && !item.alreadyCorrect)
           Text(kindForExt(item.ext) == FileKind.document
               ? 'Source: ${item.source}'
@@ -2334,7 +2472,9 @@ class _HomePageState extends State<HomePage>
             child: const Text('Cancel'),
           ),
         ]),
-      ]),
+          ]),
+        ),
+      ),
     );
   }
 
@@ -2366,7 +2506,7 @@ class _HomePageState extends State<HomePage>
                   width: 240,
                   child: item.alreadyCorrect
                       ? Text('✓ ${item.finalName}',
-                          style: const TextStyle(color: Colors.green))
+                          style: const TextStyle(color: Color(0xFF34D399)))
                       : TextFormField(
                           key: ValueKey('${item.file.path}|${item.finalName}'),
                           initialValue: item.finalName,
@@ -2387,6 +2527,29 @@ class _HomePageState extends State<HomePage>
     );
   }
 
+  Widget _sectionCard(String title, List<Widget> children) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(title,
+                  style: const TextStyle(
+                      color: accentCyan,
+                      fontSize: 17,
+                      fontWeight: FontWeight.bold)),
+              const SizedBox(height: 10),
+              ...children,
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildSettingsTab() {
     final sample = formatPhotoName(
         DateTime(2026, 10, 26, 14, 30, 45), settings, true);
@@ -2396,9 +2559,7 @@ class _HomePageState extends State<HomePage>
         controller: _settingsScroll,
         padding: const EdgeInsets.all(16),
         children: [
-      // (a) Check for updates at the top, like egui.
-      const Text('Check for updates',
-          style: TextStyle(fontWeight: FontWeight.bold)),
+      _sectionCard('Check for updates', [
       Text(updateStatus),
       Row(children: [
         Expanded(
@@ -2462,10 +2623,8 @@ class _HomePageState extends State<HomePage>
       if (updateDownloading)
         Text('Downloading… ${(updateProgress * 100).toStringAsFixed(0)}%'),
       if (updateStage != null && !updateDownloading) Text(updateStage!),
-      const SizedBox(height: 16),
-      // (b) Local AI (Ollama).
-      const Text('Local AI (Ollama)',
-          style: TextStyle(fontWeight: FontWeight.bold)),
+      ]),
+      _sectionCard('Local AI (Ollama)', [
       const Text('Ollama (documents only — photos/videos never use AI)'),
       TextFormField(
         key: ValueKey('ollamaUrl_$_settingsVersion'),
@@ -2494,33 +2653,33 @@ class _HomePageState extends State<HomePage>
           _save();
         },
       ),
-      CheckboxListTile(
+      SwitchListTile(
         title: const Text('Force AI OCR for PDFs'),
         subtitle: const Text(
             'Use Ollama vision OCR even when a PDF already has a text layer. Off = OCR only for image-only PDFs.'),
         value: settings.forceOcr,
         onChanged: (v) {
-          if (v != null) setState(() => settings.forceOcr = v);
+          setState(() => settings.forceOcr = v);
           _save();
         },
       ),
-      CheckboxListTile(
+      SwitchListTile(
         title: const Text('Append date to document names'),
         subtitle: const Text(
             'Documents get _DD-Mon-YYYY, checked against the document itself.'),
         value: settings.appendDate,
         onChanged: (v) {
-          if (v != null) setState(() => settings.appendDate = v);
+          setState(() => settings.appendDate = v);
           _save();
         },
       ),
-      CheckboxListTile(
+      SwitchListTile(
         title: const Text('Never add dates to document names'),
         subtitle: const Text(
             'Overrides "Append date" above: document names keep their stem, no date added.'),
         value: settings.neverDates,
         onChanged: (v) {
-          if (v != null) setState(() => settings.neverDates = v);
+          setState(() => settings.neverDates = v);
           _save();
         },
       ),
@@ -2535,7 +2694,7 @@ class _HomePageState extends State<HomePage>
       if (settingsStatus.isNotEmpty) Text(settingsStatus),
       const Text(
           'First-time setup: install Ollama from ollama.com, start it, then download the models in the Models section below — no terminal needed.'),
-      const SizedBox(height: 16),
+      ]),
       // (c) Models — consolidated: one row per configured model
       // (naming documents / PDF OCR) with its installed state, plus
       // a single line for any extra models Ollama happens to have.
@@ -2544,8 +2703,7 @@ class _HomePageState extends State<HomePage>
       // misleading Download button on already-installed models, and
       // the per-model rows. The log line now only carries
       // pull/installer progress and results.
-      const Text('Models',
-          style: TextStyle(fontWeight: FontWeight.bold)),
+      _sectionCard('Models', [
       const Text(
           'Names are edited above in Local AI. This is what Ollama actually has installed — download right here, no terminal needed.'),
       Text('Status: $ollamaStatus'),
@@ -2588,10 +2746,8 @@ class _HomePageState extends State<HomePage>
         ]),
       if (!Platform.isWindows)
         const SizedBox(height: 4),
-      const SizedBox(height: 16),
-      // (d) Right-click menu.
-      const Text('Right-click menu',
-          style: TextStyle(fontWeight: FontWeight.bold)),
+      ]),
+      _sectionCard('Right-click menu', [
       if (Platform.isWindows) ...[
         Text(menuStatus),
         Wrap(spacing: 8, children: [
@@ -2613,8 +2769,8 @@ class _HomePageState extends State<HomePage>
       ] else
         const Text(
             'Right-click menu integration is Windows-only. On Mac, drag files onto this window to rename them — one file opens the rename dialog here, several open the batch window.'),
-      const SizedBox(height: 16),
-      // (e) Advanced photo/video naming, collapsed like egui.
+      ]),
+      _sectionCard('Advanced', [
       ExpansionTile(
         // Keyed on the expanded flag so the screenshot capture can
         // force it open (and restore it) deterministically.
@@ -2647,11 +2803,11 @@ class _HomePageState extends State<HomePage>
               _save();
             },
           ),
-          CheckboxListTile(
+          SwitchListTile(
             title: const Text('Include time'),
             value: settings.timeOn,
             onChanged: (v) {
-              if (v != null) setState(() => settings.timeOn = v);
+              setState(() => settings.timeOn = v);
               _save();
             },
           ),
@@ -2736,10 +2892,8 @@ class _HomePageState extends State<HomePage>
               'Note: Save settings (in Local AI above) also saves these. The collision suffix only affects date names — AI document names still use _1.'),
         ],
       ),
-      const SizedBox(height: 16),
-      // (f) Photo/video dating explainer, egui wording.
-      const Text('Photos and videos are named from dates — no AI involved.',
-          style: TextStyle(fontWeight: FontWeight.bold)),
+      ]),
+      _sectionCard('How photos and videos are named', [
       const Text(
           '• By default, photos with a real Date Taken in EXIF keep full seconds (MM-DD-YY-HH-MM-SS).'),
       const Text(
@@ -2755,19 +2909,16 @@ class _HomePageState extends State<HomePage>
       const SizedBox(height: 16),
       const Text(
         'Notes: Mac build ships as a universal DMG since v1.4.5. Automatic update (v1.4.12): on-opening GitHub check with same-version patch detection, Update now installs and relaunches (silent installer on Windows, bundle swap with rollback on Mac), Dismiss silences one exact build, Reinstall / patch is the manual fallback. AI OCR for image-only PDFs now works via the Rust core (Ollama vision model), and file Created time works via Rust. Settings are saved on disk and reloaded on launch.',
-        style: TextStyle(color: Colors.grey),
+        style: TextStyle(color: navyMuted),
       ),
-      const SizedBox(height: 16),
-      // (g) Diagnostics log.
-      const Text('Diagnostics',
-          style: TextStyle(fontWeight: FontWeight.bold)),
-      CheckboxListTile(
+      ]),
+      _sectionCard('Diagnostics', [
+      SwitchListTile(
         title: const Text('Enable diagnostics logging'),
         subtitle: const Text(
             'Keeps a small rotating log (startup, updates, rename results, Ollama results — file names only, never file contents) so problems can be diagnosed after the fact.'),
         value: settings.diagnosticsLogging,
         onChanged: (v) {
-          if (v == null) return;
           setState(() => settings.diagnosticsLogging = v);
           diag.setEnabled(v);
           _save();
@@ -2787,10 +2938,8 @@ class _HomePageState extends State<HomePage>
         ),
       ]),
       if (_diagStatus.isNotEmpty) Text(_diagStatus),
-      const SizedBox(height: 16),
-      // (h) Screenshots.
-      const Text('Screenshots',
-          style: TextStyle(fontWeight: FontWeight.bold)),
+      ]),
+      _sectionCard('Screenshots', [
       const Text(
           'Capture the Rename tab (as currently staged — empty, single file, or batch) and every part of Settings, scrolled top to bottom with Advanced expanded. Saved as PNGs in your Downloads folder, overwriting previous captures.'),
       Wrap(spacing: 8, children: [
@@ -2805,6 +2954,7 @@ class _HomePageState extends State<HomePage>
         ),
       ]),
       if (_shotStatus.isNotEmpty) Text(_shotStatus),
+      ]),
       if (!_settingsLoaded) const Text('Loading saved settings…'),
     ]);
   }
