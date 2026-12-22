@@ -119,9 +119,23 @@ offering the downloaded installer for manual install.
   <br><em>Models, the right-click menu, and advanced photo/video naming.</em>
 </p>
 
+<p align="center">
+  <img src="assets/screenshot-settings-3.png" alt="Advanced photo/video naming options in Settings" width="640">
+  <br><em>Advanced naming: date order, separator, seconds, and collisions.</em>
+</p>
+
+<p align="center">
+  <img src="assets/screenshot-settings-4.png" alt="How photos and videos are named, explained in Settings" width="640">
+  <br><em>How photos and videos are named.</em>
+</p>
+
+<p align="center">
+  <img src="assets/screenshot-settings-5.png" alt="Diagnostics and screenshot capture in Settings" width="640">
+  <br><em>Diagnostics logging and screenshot capture.</em>
+</p>
+
 Settings also covers Ollama setup, model downloads, the right-click
-menu, and photo/video naming options with a live preview. The app
-follows your Windows light/dark mode.
+menu, and photo/video naming options with a live preview.
 
 ## Known gaps
 
