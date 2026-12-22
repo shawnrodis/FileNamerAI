@@ -78,10 +78,10 @@ const String appVersion = '1.4.12';
 // cards, pill switches.
 const Color accentCyan = Color(0xFF22B8E6);
 const Color accentPurple = Color(0xFF7C6BD9); // subtle only
-const Color navyBg = Color(0xFF0A101D);
-const Color navySidebar = Color(0xFF0D1526);
-const Color navyCard = Color(0xFF16233A);
-const Color navyCardBorder = Color(0xFF263A59);
+const Color navyBg = Color(0xFF05070B); // OLED near-black
+const Color navySidebar = Color(0xFF090D14);
+const Color navyCard = Color(0xFF121A2A); // charcoal-navy, one step lighter
+const Color navyCardBorder = Color(0xFF22314D);
 const Color navyText = Color(0xFFE8EEF7);
 const Color navyMuted = Color(0xFF9FB0C3);
 
@@ -829,7 +829,7 @@ ThemeData _blueCardTheme() {
     surfaceContainerLowest: navyBg,
     surfaceContainerLow: navySidebar,
     surfaceContainer: navyCard,
-    surfaceContainerHigh: const Color(0xFF1C2C47),
+    surfaceContainerHigh: const Color(0xFF182238),
     outline: navyCardBorder,
     outlineVariant: navyCardBorder,
   );
@@ -855,7 +855,7 @@ ThemeData _blueCardTheme() {
       labelColor: Colors.white,
       unselectedLabelColor: navyMuted,
       indicator: BoxDecoration(
-        color: const Color(0xFF1D6FE0),
+        color: const Color(0xFF4F63D2), // blue with a hint of purple
         borderRadius: BorderRadius.circular(999),
       ),
       indicatorSize: TabBarIndicatorSize.tab,
@@ -887,7 +887,7 @@ ThemeData _blueCardTheme() {
       style: ElevatedButton.styleFrom(
         backgroundColor: const Color(0xFF1D6FE0),
         foregroundColor: Colors.white,
-        disabledBackgroundColor: const Color(0xFF14213A),
+        disabledBackgroundColor: const Color(0xFF0E1522),
         disabledForegroundColor: navyMuted,
         elevation: 0,
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
@@ -916,7 +916,7 @@ ThemeData _blueCardTheme() {
       enabledBorder: inputBorder,
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(10),
-        borderSide: const BorderSide(color: accentCyan),
+        borderSide: const BorderSide(color: accentPurple),
       ),
     ),
     dropdownMenuTheme: const DropdownMenuThemeData(
@@ -2613,7 +2613,7 @@ class _HomePageState extends State<HomePage>
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(children: [
-                Icon(_sectionIcon(title), color: accentCyan, size: 18),
+                Icon(_sectionIcon(title), color: accentPurple, size: 18),
                 const SizedBox(width: 8),
                 Text(title,
                     style: const TextStyle(
