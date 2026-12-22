@@ -77,7 +77,7 @@ const String appVersion = '1.4.12';
 // deep navy surfaces, cyan accent, purple secondary, grouped
 // cards, pill switches.
 const Color accentCyan = Color(0xFF22B8E6);
-const Color accentPurple = Color(0xFF8B5CF6);
+const Color accentPurple = Color(0xFF7C6BD9); // subtle only
 const Color navyBg = Color(0xFF0A101D);
 const Color navySidebar = Color(0xFF0D1526);
 const Color navyCard = Color(0xFF16233A);
@@ -848,10 +848,14 @@ ThemeData _blueCardTheme() {
       elevation: 0,
       surfaceTintColor: Colors.transparent,
     ),
-    tabBarTheme: const TabBarThemeData(
-      labelColor: accentCyan,
+    tabBarTheme: TabBarThemeData(
+      labelColor: Colors.white,
       unselectedLabelColor: navyMuted,
-      indicatorColor: accentCyan,
+      indicator: BoxDecoration(
+        color: const Color(0xFF1D6FE0),
+        borderRadius: BorderRadius.circular(999),
+      ),
+      indicatorSize: TabBarIndicatorSize.tab,
       dividerColor: navyCardBorder,
     ),
     cardTheme: CardThemeData(
@@ -876,8 +880,8 @@ ThemeData _blueCardTheme() {
     ),
     elevatedButtonTheme: ElevatedButtonThemeData(
       style: ElevatedButton.styleFrom(
-        backgroundColor: const Color(0xFF1B2E4D),
-        foregroundColor: accentCyan,
+        backgroundColor: const Color(0xFF1D6FE0),
+        foregroundColor: Colors.white,
         disabledBackgroundColor: const Color(0xFF14213A),
         disabledForegroundColor: navyMuted,
         elevation: 0,
@@ -2040,10 +2044,18 @@ class _HomePageState extends State<HomePage>
       child: Scaffold(
         appBar: AppBar(
           title: const Text('File Namer AI'),
-          bottom: TabBar(controller: _tabs, tabs: const [
-            Tab(text: 'Rename'),
-            Tab(text: 'Settings'),
-          ]),
+          bottom: PreferredSize(
+            preferredSize: const Size.fromHeight(52),
+            child: Center(
+              child: SizedBox(
+                width: 320,
+                child: TabBar(controller: _tabs, tabs: const [
+                  Tab(text: 'Rename'),
+                  Tab(text: 'Settings'),
+                ]),
+              ),
+            ),
+          ),
         ),
         body: TabBarView(controller: _tabs, children: [
           _buildRenameTab(),
@@ -2228,7 +2240,10 @@ class _HomePageState extends State<HomePage>
   Widget _buildRenameTab() {
     // Single file: egui-style dialog layout. Batch (2+): table layout.
     final single = items.length == 1 ? items.first : null;
-    return Column(children: [
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 980),
+        child: Column(children: [
       // The opening update check reports here too, not just in
       // Settings — otherwise nobody sees it (Shawn, 2026-12-15:
       // every app checks for updates upon opening).
@@ -2290,23 +2305,34 @@ class _HomePageState extends State<HomePage>
                 await _addPaths(detail.files.map((f) => f.path).toList());
             await _proposeItems(added);
           },
-          child: Container(
-            height: 110,
-            width: double.infinity,
-            decoration: BoxDecoration(
-              border: Border.all(color: accentPurple, width: 2),
-              borderRadius: BorderRadius.circular(14),
-              gradient: const LinearGradient(
-                colors: [Color(0xFF12263F), Color(0xFF1B1B3A)],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
+          child: CustomPaint(
+            painter: _DashedBorderPainter(),
+            child: Container(
+              height: 170,
+              width: double.infinity,
+              decoration: BoxDecoration(
+                color: navySidebar,
+                borderRadius: BorderRadius.circular(14),
               ),
-            ),
-            child: const Center(
-              child: Text(
-                'Drop files here to rename them\nOne file opens the rename dialog right here. Several files open the batch window.',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 16),
+              child: const Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.cloud_upload_outlined,
+                        size: 44, color: accentCyan),
+                    SizedBox(height: 10),
+                    Text('Drop files here to rename them',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                            fontSize: 17, fontWeight: FontWeight.bold)),
+                    SizedBox(height: 4),
+                    Text(
+                      'One file opens the rename dialog right here. Several files open the batch window.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: navyMuted),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -2314,7 +2340,10 @@ class _HomePageState extends State<HomePage>
       ),
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12),
-        child: Wrap(spacing: 8, children: [
+        child: Wrap(
+            spacing: 8,
+            alignment: WrapAlignment.center,
+            children: [
           ElevatedButton.icon(
             onPressed: processing ? null : _pickFiles,
             icon: const Icon(Icons.folder_open),
@@ -2374,7 +2403,9 @@ class _HomePageState extends State<HomePage>
                 ? 'Done: $lastRenamed renamed • $lastFailed failed.'
                 : log),
       ),
-    ]);
+        ]),
+      ),
+    );
   }
 
   Widget _buildSingleFileView(FileItem item) {
@@ -2527,6 +2558,27 @@ class _HomePageState extends State<HomePage>
     );
   }
 
+  IconData _sectionIcon(String title) {
+    switch (title) {
+      case 'Check for updates':
+        return Icons.sync;
+      case 'Local AI (Ollama)':
+        return Icons.psychology_outlined;
+      case 'Models':
+        return Icons.layers_outlined;
+      case 'Right-click menu':
+        return Icons.mouse_outlined;
+      case 'Advanced':
+        return Icons.tune;
+      case 'Diagnostics':
+        return Icons.description_outlined;
+      case 'Screenshots':
+        return Icons.photo_camera_outlined;
+      default:
+        return Icons.info_outline;
+    }
+  }
+
   Widget _sectionCard(String title, List<Widget> children) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
@@ -2536,11 +2588,15 @@ class _HomePageState extends State<HomePage>
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(title,
-                  style: const TextStyle(
-                      color: accentCyan,
-                      fontSize: 17,
-                      fontWeight: FontWeight.bold)),
+              Row(children: [
+                Icon(_sectionIcon(title), color: accentCyan, size: 20),
+                const SizedBox(width: 8),
+                Text(title,
+                    style: const TextStyle(
+                        color: navyText,
+                        fontSize: 17,
+                        fontWeight: FontWeight.bold)),
+              ]),
               const SizedBox(height: 10),
               ...children,
             ],
@@ -2555,7 +2611,11 @@ class _HomePageState extends State<HomePage>
         DateTime(2026, 10, 26, 14, 30, 45), settings, true);
     final installed = (String m) =>
         ollamaModels.any((n) => n == m || n.startsWith('$m:'));
-    return ListView(
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 980),
+        child: ListView(
         controller: _settingsScroll,
         padding: const EdgeInsets.all(16),
         children: [
@@ -2956,6 +3016,35 @@ class _HomePageState extends State<HomePage>
       if (_shotStatus.isNotEmpty) Text(_shotStatus),
       ]),
       if (!_settingsLoaded) const Text('Loading saved settings…'),
-    ]);
+        ]),
+      ),
+    );
   }
+}
+
+
+class _DashedBorderPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = accentCyan
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.6;
+    final rrect = RRect.fromRectAndRadius(
+        Offset.zero & size, const Radius.circular(14));
+    final path = Path()..addRRect(rrect);
+    for (final metric in path.computeMetrics()) {
+      var distance = 0.0;
+      while (distance < metric.length) {
+        final next = distance + 7;
+        canvas.drawPath(
+            metric.extractPath(distance, next.clamp(0, metric.length)),
+            paint);
+        distance = next + 5;
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
