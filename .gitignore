@@ -3,3 +3,4 @@
 build/
 *.zip
 rust/target/
+installer/*.exe
