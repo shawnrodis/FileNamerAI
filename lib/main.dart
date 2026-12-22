@@ -842,7 +842,10 @@ ThemeData _blueCardTheme() {
     useMaterial3: true,
     scaffoldBackgroundColor: navyBg,
     canvasColor: navyBg,
+    visualDensity: VisualDensity.compact,
     appBarTheme: const AppBarTheme(
+      toolbarHeight: 44,
+      titleTextStyle: TextStyle(color: navyText, fontSize: 16, fontWeight: FontWeight.w600),
       backgroundColor: navySidebar,
       foregroundColor: navyText,
       elevation: 0,
@@ -856,14 +859,17 @@ ThemeData _blueCardTheme() {
         borderRadius: BorderRadius.circular(999),
       ),
       indicatorSize: TabBarIndicatorSize.tab,
-      dividerColor: navyCardBorder,
+      indicatorPadding: const EdgeInsets.symmetric(vertical: 5, horizontal: 5),
+      labelStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+      unselectedLabelStyle: const TextStyle(fontSize: 13),
+      dividerColor: Colors.transparent,
     ),
     cardTheme: CardThemeData(
       color: navyCard,
       elevation: 0,
       margin: EdgeInsets.zero,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(12),
         side: const BorderSide(color: navyCardBorder),
       ),
     ),
@@ -885,6 +891,10 @@ ThemeData _blueCardTheme() {
         disabledBackgroundColor: const Color(0xFF14213A),
         disabledForegroundColor: navyMuted,
         elevation: 0,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+        textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+        minimumSize: const Size(0, 36),
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(999),
           side: const BorderSide(color: navyCardBorder),
@@ -892,13 +902,17 @@ ThemeData _blueCardTheme() {
       ),
     ),
     textButtonTheme: TextButtonThemeData(
-      style: TextButton.styleFrom(foregroundColor: accentCyan),
+      style: TextButton.styleFrom(foregroundColor: accentCyan, padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8), textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600), minimumSize: const Size(0, 36), tapTargetSize: MaterialTapTargetSize.shrinkWrap),
     ),
     dividerTheme: const DividerThemeData(color: navyCardBorder),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
       fillColor: navySidebar,
-      labelStyle: const TextStyle(color: navyMuted),
+      isDense: true,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+      labelStyle: const TextStyle(color: navyMuted, fontSize: 13),
+      floatingLabelStyle: const TextStyle(color: navyMuted, fontSize: 12),
+      hintStyle: const TextStyle(color: navyMuted, fontSize: 13),
       border: inputBorder,
       enabledBorder: inputBorder,
       focusedBorder: OutlineInputBorder(
@@ -923,6 +937,10 @@ ThemeData _blueCardTheme() {
       textColor: navyText,
       iconColor: accentCyan,
       contentPadding: EdgeInsets.zero,
+      dense: true,
+      minVerticalPadding: 4,
+      titleTextStyle: TextStyle(color: navyText, fontSize: 13.5),
+      subtitleTextStyle: TextStyle(color: navyMuted, fontSize: 12.5, height: 1.35),
     ),
     dataTableTheme: DataTableThemeData(
       headingRowColor: WidgetStateProperty.all(navySidebar),
@@ -939,9 +957,10 @@ ThemeData _blueCardTheme() {
     progressIndicatorTheme:
         const ProgressIndicatorThemeData(color: accentCyan),
     textTheme: const TextTheme(
-      bodyMedium: TextStyle(color: navyText),
-      bodySmall: TextStyle(color: navyMuted),
-      titleMedium: TextStyle(color: navyText),
+      bodyMedium: TextStyle(color: navyText, fontSize: 13.5, height: 1.4),
+      bodySmall: TextStyle(color: navyMuted, fontSize: 12.5, height: 1.35),
+      titleMedium: TextStyle(color: navyText, fontSize: 14, fontWeight: FontWeight.w600),
+      titleSmall: TextStyle(color: navyText, fontSize: 13, fontWeight: FontWeight.w600),
     ),
   );
 }
@@ -2045,10 +2064,10 @@ class _HomePageState extends State<HomePage>
         appBar: AppBar(
           title: const Text('File Namer AI'),
           bottom: PreferredSize(
-            preferredSize: const Size.fromHeight(52),
+            preferredSize: const Size.fromHeight(40),
             child: Center(
               child: SizedBox(
-                width: 320,
+                width: 240,
                 child: TabBar(controller: _tabs, tabs: const [
                   Tab(text: 'Rename'),
                   Tab(text: 'Settings'),
@@ -2242,7 +2261,7 @@ class _HomePageState extends State<HomePage>
     final single = items.length == 1 ? items.first : null;
     return Center(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 980),
+        constraints: const BoxConstraints(maxWidth: 860),
         child: Column(children: [
       // The opening update check reports here too, not just in
       // Settings — otherwise nobody sees it (Shawn, 2026-12-15:
@@ -2308,7 +2327,7 @@ class _HomePageState extends State<HomePage>
           child: CustomPaint(
             painter: _DashedBorderPainter(),
             child: Container(
-              height: 170,
+              height: 138,
               width: double.infinity,
               decoration: BoxDecoration(
                 color: navySidebar,
@@ -2319,12 +2338,12 @@ class _HomePageState extends State<HomePage>
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Icon(Icons.cloud_upload_outlined,
-                        size: 44, color: accentCyan),
+                        size: 34, color: accentCyan),
                     SizedBox(height: 10),
                     Text('Drop files here to rename them',
                         textAlign: TextAlign.center,
                         style: TextStyle(
-                            fontSize: 17, fontWeight: FontWeight.bold)),
+                            fontSize: 15, fontWeight: FontWeight.w600)),
                     SizedBox(height: 4),
                     Text(
                       'One file opens the rename dialog right here. Several files open the batch window.',
@@ -2388,14 +2407,20 @@ class _HomePageState extends State<HomePage>
       const SizedBox(height: 8),
       Expanded(
         child: items.isEmpty
-            ? const Center(child: Text('No files yet. Drop files or add them.'))
+            ? const Center(child: Column(mainAxisSize: MainAxisSize.min, children: [
+                    Icon(Icons.inbox_outlined, size: 30, color: navyMuted),
+                    SizedBox(height: 8),
+                    Text('No files yet', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                    SizedBox(height: 3),
+                    Text('Drop files above or use Add Files.', style: TextStyle(color: navyMuted, fontSize: 12.5)),
+                  ]))
             : single != null
                 ? _buildSingleFileView(single)
                 : _buildBatchTable(),
       ),
       Container(
         width: double.infinity,
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
         color: navySidebar,
         child: Text(processing
             ? 'Working on… $log'
@@ -2581,24 +2606,27 @@ class _HomePageState extends State<HomePage>
 
   Widget _sectionCard(String title, List<Widget> children) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.only(bottom: 10),
       child: Card(
         child: Padding(
-          padding: const EdgeInsets.all(16),
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(children: [
-                Icon(_sectionIcon(title), color: accentCyan, size: 20),
+                Icon(_sectionIcon(title), color: accentCyan, size: 18),
                 const SizedBox(width: 8),
                 Text(title,
                     style: const TextStyle(
                         color: navyText,
-                        fontSize: 17,
-                        fontWeight: FontWeight.bold)),
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600)),
               ]),
-              const SizedBox(height: 10),
-              ...children,
+              const SizedBox(height: 8),
+              for (var i = 0; i < children.length; i++) ...[
+                if (i > 0) const SizedBox(height: 8),
+                children[i],
+              ],
             ],
           ),
         ),
@@ -2614,10 +2642,10 @@ class _HomePageState extends State<HomePage>
     return Align(
       alignment: Alignment.topCenter,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 980),
+        constraints: const BoxConstraints(maxWidth: 860),
         child: ListView(
         controller: _settingsScroll,
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
         children: [
       _sectionCard('Check for updates', [
       Text(updateStatus),
@@ -2841,6 +2869,7 @@ class _HomePageState extends State<HomePage>
         children: [
           const Text(
               'These change how photos and videos are named. Defaults reproduce the current logic — change nothing and nothing changes. Save settings (above) or Reset to defaults saves these too.'),
+          const SizedBox(height: 10),
           DropdownButtonFormField<String>(
             value: settings.dateOrder,
             decoration: const InputDecoration(labelText: 'Date order'),
@@ -2854,6 +2883,7 @@ class _HomePageState extends State<HomePage>
               _save();
             },
           ),
+          const SizedBox(height: 10),
           TextFormField(
             key: ValueKey('separator_$_settingsVersion'),
             initialValue: settings.separator,
@@ -2863,6 +2893,7 @@ class _HomePageState extends State<HomePage>
               _save();
             },
           ),
+          const SizedBox(height: 2),
           SwitchListTile(
             title: const Text('Include time'),
             value: settings.timeOn,
@@ -2871,6 +2902,7 @@ class _HomePageState extends State<HomePage>
               _save();
             },
           ),
+          const SizedBox(height: 10),
           DropdownButtonFormField<String>(
             value: settings.secondsRule,
             decoration: const InputDecoration(labelText: 'Seconds rule'),
@@ -2888,6 +2920,7 @@ class _HomePageState extends State<HomePage>
               _save();
             },
           ),
+          const SizedBox(height: 10),
           DropdownButtonFormField<String>(
             value: settings.timestampSource,
             decoration: const InputDecoration(labelText: 'Timestamp source'),
@@ -2903,6 +2936,7 @@ class _HomePageState extends State<HomePage>
               _save();
             },
           ),
+          const SizedBox(height: 10),
           DropdownButtonFormField<String>(
             value: settings.collisionStyle,
             decoration: const InputDecoration(labelText: 'Collision suffix style'),
@@ -2916,6 +2950,7 @@ class _HomePageState extends State<HomePage>
               _save();
             },
           ),
+          const SizedBox(height: 10),
           TextFormField(
             key: ValueKey('prefix_$_settingsVersion'),
             initialValue: settings.prefix,
@@ -2925,6 +2960,7 @@ class _HomePageState extends State<HomePage>
               _save();
             },
           ),
+          const SizedBox(height: 10),
           TextFormField(
             key: ValueKey('suffix_$_settingsVersion'),
             initialValue: settings.suffix,
