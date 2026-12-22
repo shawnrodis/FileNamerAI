@@ -859,7 +859,6 @@ ThemeData _blueCardTheme() {
         borderRadius: BorderRadius.circular(999),
       ),
       indicatorSize: TabBarIndicatorSize.tab,
-      indicatorPadding: const EdgeInsets.symmetric(vertical: 5, horizontal: 5),
       labelStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
       unselectedLabelStyle: const TextStyle(fontSize: 13),
       dividerColor: Colors.transparent,
@@ -2068,7 +2067,7 @@ class _HomePageState extends State<HomePage>
             child: Center(
               child: SizedBox(
                 width: 240,
-                child: TabBar(controller: _tabs, tabs: const [
+                child: TabBar(controller: _tabs, indicatorPadding: const EdgeInsets.symmetric(vertical: 5, horizontal: 5), tabs: const [
                   Tab(text: 'Rename'),
                   Tab(text: 'Settings'),
                 ]),
