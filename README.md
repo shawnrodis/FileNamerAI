@@ -78,9 +78,11 @@ New in v1.4.13: updates are fully automatic. The app checks on
 opening and every ~10 minutes while open, and a newer version — or
 a same-version patched build — downloads, verifies (name, size,
 SHA-256), installs silently, and relaunches with no button press.
-The restart waits while a rename is running, another app is
-fullscreen, during work hours (Tue–Sat 12:30–21:00 ET), and about
-an hour on non-server machines so the server updates first. If an
+The download runs silently in the background at a reduced rate,
+even over a fullscreen game — no prompts, no focus steal; only
+the restart waits while a rename is running, another app is
+fullscreen, or during work hours (Tue–Sat 12:30–21:00 ET), and
+the verified installer is swapped in at that safe moment. If an
 install fails, or the new build crashes on its first launch, the
 old version is restored. A short note after an update says what
 changed. Settings keeps **Check for updates** and
@@ -90,6 +92,11 @@ shows the version, machine role, last check, and result.
 The update download also streams to disk instead of sitting in
 memory, settings save once after typing instead of per
 keystroke, and the Windows installer is about 25% smaller.
+
+Patched (2026-12-24): removed the staged-rollout delay — updates
+now download as soon as they are found on every machine, with no
+server-first hour wait. Same v1.4.13, rebuilt in place; the
+in-app update check offers it as a patched build.
 
 Patch (2026-12-21): Windows icon is now backgroundless — just
 the artwork, no dark square behind it, on the exe, installer,

@@ -343,17 +343,31 @@ void main() {
       expect(inQuietRestartWindow(DateTime.utc(2026, 7, 2, 17)), isTrue);
       expect(inQuietRestartWindow(DateTime.utc(2026, 7, 2, 16)), isFalse);
     });
-    test('staged rollout: server first, others ~1h + spread', () {
-      expect(stagedDelayMinutes('fp', 'SERVER-SHAWNR'), 0);
-      final d = stagedDelayMinutes('fp', 'DESKTOP-SHAWNR');
-      expect(d, inInclusiveRange(60, 75));
-      expect(stagedDelayMinutes('fp', 'DESKTOP-SHAWNR'), d); // stable
+    test('machine role for the diagnostics line', () {
       expect(machineRole('SERVER-SHAWNR'), 'server');
+      expect(machineRole('DESKTOP-SHAWNR'), 'client');
       expect(machineRole('BOSS MAC'), 'client');
-      final at = stagedEligibleAt(
-          '2026-12-24T00:00:00Z', 'fp', 'DESKTOP-SHAWNR');
-      expect(at, DateTime.utc(2026, 12, 24).add(Duration(minutes: d)));
-      expect(stagedEligibleAt('junk', 'fp', 'x'), isNull);
+    });
+    test('background download pacing holds the low-I/O rate', () {
+      // 8 MiB in 1s at a 4 MiB/s cap: wait ~1s more.
+      expect(
+          backgroundPacingDelay(
+              bytesSoFar: 8 * 1024 * 1024,
+              elapsed: const Duration(seconds: 1)),
+          const Duration(seconds: 1));
+      // At or below the rate: no wait.
+      expect(
+          backgroundPacingDelay(
+              bytesSoFar: 4 * 1024 * 1024,
+              elapsed: const Duration(seconds: 1)),
+          Duration.zero);
+      expect(
+          backgroundPacingDelay(
+              bytesSoFar: 1024, elapsed: const Duration(minutes: 1)),
+          Duration.zero);
+      expect(
+          backgroundPacingDelay(bytesSoFar: 0, elapsed: Duration.zero),
+          Duration.zero);
     });
     test('rate limit delay: retry-after, reset, cap', () {
       final now = DateTime.utc(2026, 12, 24, 12);

@@ -31,8 +31,10 @@
 // detection via asset fingerprint, SHA-256-verified streamed
 // download, silent NSIS + relaunch on Windows, bundle-swap +
 // quarantine strip on macOS, rollback on failed install and on
-// crash-on-first-launch, staged/quiet/fullscreen/busy restart
-// deferral, manual Check/Reinstall bypasses deferrals). AI OCR for image-only PDFs works via the Rust core
+// crash-on-first-launch, quiet/fullscreen/busy restart
+// deferral with silent low-I/O background download/verify and
+// no staged-rollout delay, manual Check/Reinstall bypasses
+// deferrals). AI OCR for image-only PDFs works via the Rust core
 // (Ollama vision model), with a Force AI OCR toggle in Settings.
 // Diagnostics: rotating log in the app-support folder (Settings >
 // Diagnostics, on by default, Copy log / Open log) covering
@@ -1125,7 +1127,6 @@ class _HomePageState extends State<HomePage>
   String updateAssetName = '';
   int updateAssetSize = 0;
   String updateAssetDigest = '';
-  String updateAssetUpdatedAt = '';
   String updateFingerprint = '';
   String updateNotes = '';
   bool updateIsPatch = false;
@@ -1139,7 +1140,7 @@ class _HomePageState extends State<HomePage>
   Timer? _settingsSaveTimer;
   int _updateFailures = 0;
   bool _manualPending = false;
-  String _stagedFingerprint = '';
+  String _verifiedFingerprint = '';
   String _lastDeferReason = '';
   String _updateResult = 'not checked yet';
   String _lastLoggedResult = '';
@@ -1164,7 +1165,7 @@ class _HomePageState extends State<HomePage>
   String _diagStatus = '';
 
   // The banner reports an update in flight (downloading /
-  // staged-deferred / manual fallback); there is no Dismiss —
+  // restart-deferred / manual fallback); there is no Dismiss —
   // updates install themselves, only the post-update changelog
   // toast is dismissible.
   bool get _updateBannerVisible =>
@@ -1810,11 +1811,15 @@ class _HomePageState extends State<HomePage>
   // rate-limit aware), and a found update — newer version or
   // same-version patched build by asset fingerprint — downloads,
   // verifies (exact name/size + SHA-256), installs silently and
-  // relaunches with no button press. Restart defers while busy,
-  // while another app is fullscreen (Windows), during quiet
-  // hours Tue-Sat 12:30-21:00 ET, and for the staged-rollout
-  // hour on non-server machines (server first); the manual
-  // Check / Reinstall buttons bypass every deferral except busy.
+  // relaunches with no button press. No staged-rollout delay:
+  // download/verify runs silently in the background as soon as
+  // an update is found -- paced low-I/O, no window raise or
+  // prompt over a fullscreen game -- and only the restart
+  // defers while busy, while another app is fullscreen
+  // (Windows), or during quiet hours Tue-Sat 12:30-21:00 ET,
+  // swapping the staged verified installer in at the safe
+  // moment; the manual Check / Reinstall buttons bypass every
+  // deferral except busy.
   // Failed verify installs nothing; a failed install rolls back
   // to the backed-up copy; a build that crashes on first launch
   // is rolled back on its next start and blocked from
@@ -1913,7 +1918,6 @@ class _HomePageState extends State<HomePage>
     updateAssetName = expected;
     updateAssetSize = (asset['size'] as int?) ?? 0;
     updateAssetDigest = (asset['digest'] as String?) ?? '';
-    updateAssetUpdatedAt = (asset['updated_at'] as String?) ?? '';
     updateFingerprint = fingerprintFromAsset(asset);
     updateNotes = notes;
   }
@@ -1924,7 +1928,6 @@ class _HomePageState extends State<HomePage>
     updateAssetName = '';
     updateAssetSize = 0;
     updateAssetDigest = '';
-    updateAssetUpdatedAt = '';
     updateFingerprint = '';
     updateNotes = '';
     updateIsPatch = false;
@@ -1986,7 +1989,7 @@ class _HomePageState extends State<HomePage>
             _deferTimer?.isActive == true &&
             fingerprint == updateFingerprint) {
           _scheduleNextCheck();
-          return; // already staged/deferred; defer timer owns it
+          return; // already downloaded/deferred; defer timer owns it
         }
         _recordLatestAsset(tag, latest.asset, latest.expected, latest.notes);
         updateIsPatch = patched;
@@ -2053,15 +2056,16 @@ class _HomePageState extends State<HomePage>
     _updateResult = 'v$updateTag deferred — $reason';
     if (!mounted) return;
     setState(() => updateStage =
-        'Update v$updateTag staged — restart deferred: $reason.');
+        'Update v$updateTag downloaded — restart deferred: $reason.');
     _deferTimer?.cancel();
     _deferTimer =
         Timer(wait, () => _maybeInstall(manual: manual || _manualPending));
   }
 
-  /// Busy always defers (even manual). Staged-rollout,
-  /// fullscreen and quiet-hours gates are re-checked after
-  /// download/verify, so the installer stages while they apply.
+  /// Busy always defers (even manual). Fullscreen and
+  /// quiet-hours gates are checked after download/verify, so
+  /// the download runs silently in the background while they
+  /// apply and only the restart waits.
   Future<void> _maybeInstall({bool manual = false}) async {
     if (updateTag == null || updateDownloading) return;
     if (_updateBusy) {
@@ -2080,7 +2084,7 @@ class _HomePageState extends State<HomePage>
   // path for a broken install, and the manual fallback when an
   // automatic update fails. A newer release simply updates; an
   // older one is refused so a reinstall can never downgrade.
-  // Manual: bypasses staged-rollout / quiet / fullscreen gates.
+  // Manual: bypasses quiet / fullscreen restart gates.
   Future<void> _reinstallPatch() async {
     if (updateChecking || updateDownloading) return;
     setState(() {
@@ -2135,40 +2139,34 @@ class _HomePageState extends State<HomePage>
     var verified = false;
     try {
       dest = File(p.join(Directory.systemTemp.path, updateAssetName));
-      // Reuse an already-verified staged download (deferred by
-      // quiet hours after downloading) instead of fetching the
-      // installer again; re-verify size + SHA-256 from disk.
-      if (_stagedFingerprint == updateFingerprint &&
+      // Reuse an already-verified download (restart deferred
+      // by fullscreen/quiet hours after downloading) instead of
+      // fetching the installer again; re-verify from disk.
+      if (_verifiedFingerprint == updateFingerprint &&
           await dest.exists() &&
           await dest.length() == updateAssetSize &&
           await _verifyFile(dest)) {
-        diag.log('update: reusing staged verified $updateAssetName');
+        diag.log('update: reusing verified $updateAssetName');
       } else {
-        await _downloadVerified(dest);
+        await _downloadVerified(dest, paced: auto);
       }
       verified = true;
-      _stagedFingerprint = updateFingerprint;
+      _verifiedFingerprint = updateFingerprint;
       diag.log('update download verified: $updateAssetName '
           '($updateAssetSize bytes, SHA-256 ok), installing v$updateTag');
       diag.flush();
       // Restart gates (automatic only), checked after
-      // download/verify so the installer stages while they
-      // apply. Manual installs bypass all but busy.
+      // download/verify: the download already ran silently in
+      // the background, so only the restart waits here and the
+      // verified installer stays staged for the safe moment.
+      // Manual installs bypass all but busy.
       if (auto) {
         final now = DateTime.now().toUtc();
-        final eligible = stagedEligibleAt(
-            updateAssetUpdatedAt, updateFingerprint, Platform.localHostname);
         String? reason;
         var wait = const Duration(minutes: 2);
         if (processing || ollamaBusy || _capturing) {
           reason = 'another operation is running';
           wait = const Duration(minutes: 1);
-        } else if (eligible != null && now.isBefore(eligible)) {
-          reason = 'staged rollout, server first (~1h)';
-          final until = eligible.difference(now);
-          wait = until > const Duration(minutes: 15)
-              ? const Duration(minutes: 15)
-              : until + const Duration(seconds: 5);
         } else if (RustBridge.foregroundFullscreen()) {
           reason = 'fullscreen app in foreground';
         } else if (inQuietRestartWindow(now)) {
@@ -2177,7 +2175,7 @@ class _HomePageState extends State<HomePage>
         }
         if (reason != null) {
           setState(() => updateDownloading = false);
-          diag.log('update v$updateTag staged and verified; '
+          diag.log('update v$updateTag downloaded and verified; '
               'restart deferred: $reason');
           diag.flush();
           _deferInstall(reason, wait);
@@ -2206,7 +2204,7 @@ class _HomePageState extends State<HomePage>
       if (!verified) {
         // Bad download: never reuse it, install nothing, keep
         // running. Backoff retry via the periodic check.
-        _stagedFingerprint = '';
+        _verifiedFingerprint = '';
         try {
           if (dest != null && await dest.exists()) await dest.delete();
         } catch (_) {}
@@ -2232,7 +2230,7 @@ class _HomePageState extends State<HomePage>
   /// MZ header, and SHA-256 against GitHub's digest before
   /// returning — a redirect/error page or truncated/tampered
   /// file must never be installed, and must never exit the app.
-  Future<void> _downloadVerified(File dest) async {
+  Future<void> _downloadVerified(File dest, {bool paced = false}) async {
     if (updateAssetSize <= 0) {
       throw StateError('release reported no size — download it manually');
     }
@@ -2248,6 +2246,10 @@ class _HomePageState extends State<HomePage>
       var got = 0;
       var lastPct = -1;
       var head = <int>[];
+      // Automatic downloads are paced low-I/O so background
+      // download/verify never disturbs a fullscreen game;
+      // manual Check/Reinstall runs at full speed.
+      final pacing = Stopwatch()..start();
       try {
         await for (final chunk in req.stream) {
           sink.add(chunk);
@@ -2260,6 +2262,11 @@ class _HomePageState extends State<HomePage>
               lastPct = pct;
               setState(() => updateProgress = got / total);
             }
+          }
+          if (paced) {
+            final wait = backgroundPacingDelay(
+                bytesSoFar: got, elapsed: pacing.elapsed);
+            if (wait > Duration.zero) await Future.delayed(wait);
           }
         }
         await sink.flush();
@@ -2287,7 +2294,7 @@ class _HomePageState extends State<HomePage>
     }
   }
 
-  /// Re-verify a staged file from disk (streamed hash).
+  /// Re-verify a downloaded file from disk (streamed hash).
   Future<bool> _verifyFile(File f) async {
     try {
       final digestSink = _DigestSink();
@@ -3313,7 +3320,7 @@ class _HomePageState extends State<HomePage>
       Text(
           'You\'re running v$appVersion. Updates are automatic: the app checks GitHub on opening and every ~10 minutes while open — that check is its only network call besides local Ollama; no files or names are uploaded. '
           '${Platform.isMacOS ? 'A found update downloads the disk image in-app (verified by name, size and SHA-256), swaps the app bundle in place, and relaunches — no press needed. If anything fails, the old version is restored.' : 'A found update downloads the installer in-app (verified by name, size and SHA-256), installs silently over this copy, and relaunches — no press needed. If anything fails, the old version is restored.'} '
-          'Restart waits while you are busy, another app is fullscreen, during work hours (Tue–Sat 12:30–21:00 ET), and about an hour on non-server machines so the server updates first.'),
+          'The download runs silently in the background at a reduced rate, even over a fullscreen game — no prompts, no focus steal; only the restart waits while you are busy, another app is fullscreen, or during work hours (Tue–Sat 12:30–21:00 ET), and the verified installer is swapped in at that safe moment.'),
       const Text(
           'Check for updates and Reinstall / patch are the manual path: they install right away, skipping those waits. Reinstall / patch also repairs a broken install.'),
       if (updateManualPath != null) ...[

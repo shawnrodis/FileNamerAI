@@ -380,9 +380,13 @@ exit 0
 // MasteringReality / Toolbox): check on opening and periodically
 // while open, download/verify/install/restart with no button
 // press, manual Check/Reinstall bypasses deferrals, jitter and
-// backoff, ETag + rate-limit aware, staged rollout server-first
-// (~1h), quiet restart deferral (fullscreen foreground and
-// Tue-Sat 12:30-21:00 ET), rollback on failed verify and on
+// backoff, ETag + rate-limit aware, no staged-rollout delay
+// (download/verify runs silently in the background as soon as
+// an update is found, paced low-I/O with no window raise or
+// prompt over a fullscreen game; only the restart defers --
+// busy, fullscreen foreground, Tue-Sat 12:30-21:00 ET --
+// swapping the staged verified installer in at the safe
+// moment), rollback on failed verify and on
 // crash-on-first-launch, one dismissible changelog toast after
 // a proven update. No toggles.
 
@@ -412,8 +416,9 @@ DateTime easternTime(DateTime utc) {
 }
 
 /// Quiet restart window: Tue-Sat 12:30-21:00 Eastern (work
-/// hours). Automatic restart defers; download/verify may finish
-/// and stage. Manual installs bypass this.
+/// hours). Only the automatic restart defers; download/verify
+/// proceeds in the background and stages. Manual installs
+/// bypass this.
 bool inQuietRestartWindow(DateTime nowUtc) {
   final et = easternTime(nowUtc);
   if (et.weekday < DateTime.tuesday || et.weekday > DateTime.saturday) {
@@ -423,31 +428,29 @@ bool inQuietRestartWindow(DateTime nowUtc) {
   return mins >= 12 * 60 + 30 && mins < 21 * 60;
 }
 
-/// Machine role for the diagnostics line and staged rollout:
-/// a hostname containing SERVER is the server copy.
+/// Machine role for the diagnostics line: a hostname
+/// containing SERVER is the server copy.
 String machineRole(String hostname) =>
     hostname.toUpperCase().contains('SERVER') ? 'server' : 'client';
 
-/// Staged rollout: the server copy updates first; every other
-/// machine waits ~1h after the asset lands (plus a stable
-/// 0-15 min per-machine spread) so a bad build is caught on the
-/// server before it reaches the main PC / Mac.
-int stagedDelayMinutes(String fingerprint, String hostname) {
-  if (machineRole(hostname) == 'server') return 0;
-  var hash = 0;
-  for (final c in '$fingerprint|$hostname'.codeUnits) {
-    hash = (hash * 31 + c) & 0x7fffffff;
-  }
-  return 60 + hash % 16;
-}
+/// Automatic downloads are paced to this rate so background
+/// download/verify stays low-I/O and never disturbs a
+/// fullscreen game; manual Check/Reinstall downloads are not
+/// paced.
+const int autoDownloadBytesPerSecond = 4 * 1024 * 1024;
 
-DateTime? stagedEligibleAt(
-    String assetUpdatedAt, String fingerprint, String hostname) {
-  final t = DateTime.tryParse(assetUpdatedAt);
-  if (t == null) return null;
-  return t
-      .toUtc()
-      .add(Duration(minutes: stagedDelayMinutes(fingerprint, hostname)));
+/// How long to pause after receiving [bytesSoFar] in [elapsed]
+/// to hold the automatic download at
+/// [autoDownloadBytesPerSecond]. Zero when already at or below
+/// the rate (a slow network paces itself).
+Duration backgroundPacingDelay({
+  required int bytesSoFar,
+  required Duration elapsed,
+}) {
+  if (bytesSoFar <= 0) return Duration.zero;
+  final targetMs = bytesSoFar * 1000 ~/ autoDownloadBytesPerSecond;
+  final waitMs = targetMs - elapsed.inMilliseconds;
+  return waitMs > 0 ? Duration(milliseconds: waitMs) : Duration.zero;
 }
 
 /// How long to wait before the next check when GitHub rate
