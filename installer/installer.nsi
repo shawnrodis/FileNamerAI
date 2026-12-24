@@ -8,7 +8,7 @@
 ; flutter_assets) must all be installed together.
 
 !define APP_NAME "File Namer AI"
-!define APP_VERSION "1.4.12"
+!define APP_VERSION "1.4.13"
 !define APP_PUBLISHER "Shawn Rodis"
 !define APP_URL "https://github.com/shawnrodis/FileNamerAI"
 
@@ -16,6 +16,7 @@ Name "${APP_NAME} ${APP_VERSION}"
 OutFile "FileNamerAI-Setup-v${APP_VERSION}.exe"
 InstallDir "$LOCALAPPDATA\FileNamerAI"
 RequestExecutionLevel user
+SetCompressor /SOLID lzma
 ShowInstDetails show
 
 !include "MUI2.nsh"
@@ -46,6 +47,12 @@ Section "File Namer AI" SecApp
   Delete "$INSTDIR\FileNamerAI.exe"
   ; All files from the Flutter Windows Release folder, including data/.
   File /r "staging\*.*"
+  ; Version marker: the auto-update helper proves the new build
+  ; landed by this file changing to the expected version
+  ; (same-version patches included — compile date/time differ).
+  FileOpen $0 "$INSTDIR\version.txt" w
+  FileWrite $0 "${APP_VERSION} ${__DATE__} ${__TIME__}"
+  FileClose $0
   ; Drop the previous icon files; shortcuts and the right-click
   ; menu now point at the backgroundless FileNamerAI-v4.ico.
   Delete "$INSTDIR\FileNamerAI-v3.ico"
@@ -84,7 +91,7 @@ Section "Desktop Icon" SecDesktop
   CreateShortcut "$DESKTOP\File Namer AI.lnk" "$INSTDIR\filenamer_ai_flutter.exe" "" "$INSTDIR\FileNamerAI-v4.ico" 0
 SectionEnd
 
-; Silent installs are the in-app auto-update (v1.4.12: the app
+; Silent installs are the in-app auto-update (v1.4.13: the app
 ; downloads this installer, runs it with /S into the current
 ; install folder, and relaunches). A silent update must not
 ; recreate a desktop icon the user chose not to have, so the
@@ -106,6 +113,7 @@ Section "Uninstall"
   ; Flutter version before the install-section delete above existed.
   Delete "$INSTDIR\FileNamerAI.exe"
   Delete "$INSTDIR\filenamer_ai_flutter.exe"
+  Delete "$INSTDIR\version.txt"
   Delete "$INSTDIR\FileNamerAI-v4.ico"
   Delete "$INSTDIR\FileNamerAI-v3.ico"
   Delete "$INSTDIR\FileNamerAI-v2.ico"

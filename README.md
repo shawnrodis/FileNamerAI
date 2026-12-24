@@ -67,12 +67,26 @@ uploaded: your files, their contents, and their names never leave your
 machine. Document naming talks only to Ollama running on your own
 computer.
 
-The single exception is updates. When the app opens, it checks GitHub
-for a newer release of File Namer AI itself, and downloads the
-installer or disk image if you choose to update. That request carries
-no file data.
+The single exception is updates. The app checks GitHub for a newer
+release of File Namer AI itself when it opens and every ~10 minutes
+while open, and installs it automatically. That request carries no
+file data.
 
 ## Updates
+
+New in v1.4.13: updates are fully automatic. The app checks on
+opening and every ~10 minutes while open, and a newer version — or
+a same-version patched build — downloads, verifies (name, size,
+SHA-256), installs silently, and relaunches with no button press.
+The restart waits while a rename is running, another app is
+fullscreen, during work hours (Tue–Sat 12:30–21:00 ET), and about
+an hour on non-server machines so the server updates first. If an
+install fails, or the new build crashes on its first launch, the
+old version is restored. A short note after an update says what
+changed. Settings keeps **Check for updates** and
+**Reinstall / patch** as the manual path; they install right away,
+skipping the waits. The status line in the footer and Settings
+shows the version, machine role, last check, and result.
 
 Patch (2026-12-21): Windows icon is now backgroundless — just
 the artwork, no dark square behind it, on the exe, installer,

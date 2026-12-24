@@ -246,7 +246,8 @@ if ! open "$TARGET"; then
   exit 1
 fi
 echo "helper: update installed and relaunched"
-rm -rf "$BACKUP"
+# Backup bundle is kept until the new build proves its first
+# launch (crash-on-first-launch guard in the app deletes it).
 rm -f "$DMG"
 exit 0
 ''';
@@ -263,13 +264,18 @@ bool windowsPathSafeForBat(String path) =>
     !path.contains('\r');
 
 /// The Windows update batch file: wait for this app process to
-/// exit (so the installer can replace the running exe), run the
-/// NSIS installer silently (/S) into the current install folder
-/// (/D= must be the last argument and is intentionally unquoted —
-/// NSIS takes the rest of the command line, spaces included),
-/// promote the pending-update marker on success, then relaunch
-/// the app either way (new build on success, old build if the
-/// installer failed) and delete itself.
+/// exit (so the installer can replace the running exe), back up
+/// the current install folder, run the NSIS installer silently
+/// (/S) into the current install folder (/D= must be the last
+/// argument and is intentionally unquoted — NSIS takes the rest
+/// of the command line, spaces included), prove the new build
+/// landed (installer exit code, exe present, version.txt marker
+/// at the expected version and changed from the old marker when
+/// one existed), roll back to the backup when proof fails, and
+/// relaunch either way. The backup is kept after a proven
+/// install until the new build's first launch succeeds
+/// (crash-on-first-launch guard in the app deletes it); the
+/// pending marker is promoted only on proof.
 ///
 /// All paths must pass [windowsPathSafeForBat] first; the caller
 /// checks and falls back to the manual installer if not.
@@ -280,6 +286,8 @@ String windowsUpdateBatScript({
   required String exePath,
   required String pendingMarker,
   required String installedMarker,
+  required String backupDir,
+  required String expectedVersion,
 }) {
   return '@echo off\r\n'
       'setlocal\r\n'
@@ -289,16 +297,207 @@ String windowsUpdateBatScript({
       'set "FNAI_EXE=$exePath"\r\n'
       'set "FNAI_PENDING=$pendingMarker"\r\n'
       'set "FNAI_MARKER=$installedMarker"\r\n'
+      'set "FNAI_BACKUP=$backupDir"\r\n'
+      'set "FNAI_VERSION=$expectedVersion"\r\n'
       'powershell -NoProfile -Command "try { Wait-Process -Id %FNAI_PID% -Timeout 60 -ErrorAction Stop } catch {}" >nul 2>&1\r\n'
       'timeout /t 1 /nobreak >nul\r\n'
+      'set "FNAI_OLDMARK="\r\n'
+      'if exist "%FNAI_INSTDIR%\\version.txt" set /p FNAI_OLDMARK=<"%FNAI_INSTDIR%\\version.txt"\r\n'
+      'if exist "%FNAI_BACKUP%" rmdir /s /q "%FNAI_BACKUP%" >nul 2>&1\r\n'
+      'robocopy "%FNAI_INSTDIR%" "%FNAI_BACKUP%" /E /NFL /NDL /NJH /NJS /NP >nul 2>&1\r\n'
       'start /wait "" "%FNAI_INSTALLER%" /S /D=%FNAI_INSTDIR%\r\n'
-      'if errorlevel 1 goto failed\r\n'
+      'set FNAI_RC=%ERRORLEVEL%\r\n'
+      'if not "%FNAI_RC%"=="0" goto failed\r\n'
+      'if not exist "%FNAI_EXE%" goto failed\r\n'
+      'set "FNAI_NEWMARK="\r\n'
+      'if exist "%FNAI_INSTDIR%\\version.txt" set /p FNAI_NEWMARK=<"%FNAI_INSTDIR%\\version.txt"\r\n'
+      'set "FNAI_NEWVER="\r\n'
+      'for /f "tokens=1" %%V in ("%FNAI_NEWMARK%") do set "FNAI_NEWVER=%%V"\r\n'
+      'if not "%FNAI_NEWVER%"=="%FNAI_VERSION%" goto failed\r\n'
+      'if not "%FNAI_OLDMARK%"=="" if "%FNAI_NEWMARK%"=="%FNAI_OLDMARK%" goto failed\r\n'
       'move /Y "%FNAI_PENDING%" "%FNAI_MARKER%" >nul 2>&1\r\n'
       'del "%FNAI_INSTALLER%" >nul 2>&1\r\n'
       'goto relaunch\r\n'
       ':failed\r\n'
       'del "%FNAI_PENDING%" >nul 2>&1\r\n'
+      'if exist "%FNAI_BACKUP%\\filenamer_ai_flutter.exe" robocopy "%FNAI_BACKUP%" "%FNAI_INSTDIR%" /MIR /NFL /NDL /NJH /NJS /NP >nul 2>&1\r\n'
       ':relaunch\r\n'
       'start "" "%FNAI_EXE%"\r\n'
       'del "%~f0"\r\n';
+}
+
+/// Crash-on-first-launch rollback (Windows): the new build
+/// started, never proved itself, and was relaunched — restore
+/// the backed-up install folder over it and relaunch the old
+/// build. Spawned by the crashing build itself on its second
+/// start; waits for that process to exit first.
+String windowsRollbackBatScript({
+  required int pid,
+  required String installDir,
+  required String exePath,
+  required String backupDir,
+}) {
+  return '@echo off\r\n'
+      'setlocal\r\n'
+      'set "FNAI_PID=$pid"\r\n'
+      'set "FNAI_INSTDIR=$installDir"\r\n'
+      'set "FNAI_EXE=$exePath"\r\n'
+      'set "FNAI_BACKUP=$backupDir"\r\n'
+      'powershell -NoProfile -Command "try { Wait-Process -Id %FNAI_PID% -Timeout 60 -ErrorAction Stop } catch {}" >nul 2>&1\r\n'
+      'timeout /t 1 /nobreak >nul\r\n'
+      'if exist "%FNAI_BACKUP%\\filenamer_ai_flutter.exe" robocopy "%FNAI_BACKUP%" "%FNAI_INSTDIR%" /MIR /NFL /NDL /NJH /NJS /NP >nul 2>&1\r\n'
+      'start "" "%FNAI_EXE%"\r\n'
+      'del "%~f0"\r\n';
+}
+
+/// Crash-on-first-launch rollback (macOS): swap the kept backup
+/// bundle back in and relaunch it. RAW string, argv paths only:
+///   argv: pid target_app backup_app log_file
+const String macRollbackHelperScript = r'''#!/bin/sh
+# FileNamerAI macOS crash-on-first-launch rollback.
+# argv: pid target backup log
+PID="$1"; TARGET="$2"; BACKUP="$3"; LOG="$4"
+exec >>"$LOG" 2>&1
+echo "rollback: waiting for pid $PID"
+i=0
+while kill -0 "$PID" 2>/dev/null; do
+  i=$((i+1))
+  if [ "$i" -gt 600 ]; then echo "rollback: app did not quit in 60s, aborting"; exit 1; fi
+  sleep 0.1
+done
+if [ ! -e "$BACKUP" ]; then echo "rollback: no backup bundle"; open "$TARGET"; exit 1; fi
+rm -rf "$TARGET"
+mv "$BACKUP" "$TARGET"
+xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null
+open "$TARGET"
+echo "rollback: old build restored and relaunched"
+exit 0
+''';
+
+// ------------------------------------------------ fleet auto-update
+//
+// Same standard as the rest of the fleet (UtilityCloset /
+// MasteringReality / Toolbox): check on opening and periodically
+// while open, download/verify/install/restart with no button
+// press, manual Check/Reinstall bypasses deferrals, jitter and
+// backoff, ETag + rate-limit aware, staged rollout server-first
+// (~1h), quiet restart deferral (fullscreen foreground and
+// Tue-Sat 12:30-21:00 ET), rollback on failed verify and on
+// crash-on-first-launch, one dismissible changelog toast after
+// a proven update. No toggles.
+
+/// Next periodic check: ~10 min after success, exponential
+/// backoff 10/20/40/60 min after failures, ±20% jitter either
+/// way so a fleet of installs never checks in lockstep.
+Duration updateCheckDelay(int failures, double jitter01) {
+  final baseMin = failures <= 0 ? 10 : (10 << (failures - 1)).clamp(10, 60);
+  final factor = 0.8 + 0.4 * jitter01.clamp(0.0, 1.0);
+  return Duration(seconds: (baseMin * 60 * factor).round());
+}
+
+DateTime _nthSundayUtc(int year, int month, int n, int hourUtc) {
+  final first = DateTime.utc(year, month, 1);
+  final add = (7 - first.weekday) % 7;
+  return DateTime.utc(year, month, 1 + add + (n - 1) * 7, hourUtc);
+}
+
+/// US Eastern wall time for a UTC instant (DST: second Sunday of
+/// March 07:00 UTC to first Sunday of November 06:00 UTC).
+DateTime easternTime(DateTime utc) {
+  final u = utc.toUtc();
+  final dstStart = _nthSundayUtc(u.year, 3, 2, 7);
+  final dstEnd = _nthSundayUtc(u.year, 11, 1, 6);
+  final dst = !u.isBefore(dstStart) && u.isBefore(dstEnd);
+  return u.add(Duration(hours: dst ? -4 : -5));
+}
+
+/// Quiet restart window: Tue-Sat 12:30-21:00 Eastern (work
+/// hours). Automatic restart defers; download/verify may finish
+/// and stage. Manual installs bypass this.
+bool inQuietRestartWindow(DateTime nowUtc) {
+  final et = easternTime(nowUtc);
+  if (et.weekday < DateTime.tuesday || et.weekday > DateTime.saturday) {
+    return false;
+  }
+  final mins = et.hour * 60 + et.minute;
+  return mins >= 12 * 60 + 30 && mins < 21 * 60;
+}
+
+/// Machine role for the diagnostics line and staged rollout:
+/// a hostname containing SERVER is the server copy.
+String machineRole(String hostname) =>
+    hostname.toUpperCase().contains('SERVER') ? 'server' : 'client';
+
+/// Staged rollout: the server copy updates first; every other
+/// machine waits ~1h after the asset lands (plus a stable
+/// 0-15 min per-machine spread) so a bad build is caught on the
+/// server before it reaches the main PC / Mac.
+int stagedDelayMinutes(String fingerprint, String hostname) {
+  if (machineRole(hostname) == 'server') return 0;
+  var hash = 0;
+  for (final c in '$fingerprint|$hostname'.codeUnits) {
+    hash = (hash * 31 + c) & 0x7fffffff;
+  }
+  return 60 + hash % 16;
+}
+
+DateTime? stagedEligibleAt(
+    String assetUpdatedAt, String fingerprint, String hostname) {
+  final t = DateTime.tryParse(assetUpdatedAt);
+  if (t == null) return null;
+  return t
+      .toUtc()
+      .add(Duration(minutes: stagedDelayMinutes(fingerprint, hostname)));
+}
+
+/// How long to wait before the next check when GitHub rate
+/// limits us: Retry-After wins, else wait for the rate-limit
+/// reset, capped at 2h so a bogus header cannot park updates
+/// forever. Null when neither header is usable.
+Duration? rateLimitDelay({
+  String? retryAfterSeconds,
+  String? resetEpochSeconds,
+  required DateTime nowUtc,
+}) {
+  const cap = Duration(hours: 2);
+  final retry = int.tryParse((retryAfterSeconds ?? '').trim());
+  if (retry != null && retry > 0) {
+    final d = Duration(seconds: retry);
+    return d > cap ? cap : d;
+  }
+  final reset = int.tryParse((resetEpochSeconds ?? '').trim());
+  if (reset != null && reset > 0) {
+    final at = DateTime.fromMillisecondsSinceEpoch(reset * 1000, isUtc: true);
+    final d = at.difference(nowUtc.toUtc()) + const Duration(seconds: 5);
+    if (d <= Duration.zero) return const Duration(minutes: 1);
+    return d > cap ? cap : d;
+  }
+  return null;
+}
+
+/// First-launch guard decision for a pending update that has
+/// landed (marker promoted / version proven): attempts counts
+/// starts of the new build that never reached proof. The first
+/// start proceeds (and proofs itself once the window is up); a
+/// second start with no proof means the first crashed, so roll
+/// back instead of running the bad build again.
+enum FirstLaunchDecision { proceed, rollback }
+
+FirstLaunchDecision firstLaunchDecision(int attempts) =>
+    attempts >= 1 ? FirstLaunchDecision.rollback : FirstLaunchDecision.proceed;
+
+/// One-line changelog excerpt for the post-update toast: first
+/// meaningful line of the release notes, markdown stripped,
+/// capped so the toast stays a toast.
+String changelogExcerpt(String notes) {
+  for (final raw in notes.split('\n')) {
+    var line = raw.trim();
+    if (line.isEmpty) continue;
+    line = line.replaceAll(RegExp(r'^[#>\-\*\s]+'), '').trim();
+    line = line.replaceAll('**', '').replaceAll('`', '');
+    if (line.isEmpty) continue;
+    if (line.length > 220) line = '${line.substring(0, 217)}…';
+    return line;
+  }
+  return '';
 }

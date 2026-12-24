@@ -1815,6 +1815,73 @@ pub extern "C" fn fna_install_menu(exe_path: *const c_char) -> *mut c_char {
     }
 }
 
+/// True when another app is fullscreen in the foreground
+/// (Windows): the auto-update restart defers so it never
+/// steals focus mid-game/session. Desktop/taskbar/own window
+/// and ordinary maximized windows do not count: the foreground
+/// rect must cover its whole monitor. Checked only at the
+/// install gate, never polled. Non-Windows: always false
+/// (quiet-hours/busy/staged gates still apply there).
+#[cfg(windows)]
+fn foreground_fullscreen() -> bool {
+    use std::ffi::c_void;
+    type Hwnd = *mut c_void;
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        monitor: Rect,
+        work: Rect,
+        flags: u32,
+    }
+    extern "system" {
+        fn GetForegroundWindow() -> Hwnd;
+        fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+        fn GetClassNameW(hwnd: Hwnd, name: *mut u16, max: i32) -> i32;
+        fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> *mut c_void;
+        fn GetMonitorInfoW(mon: *mut c_void, info: *mut MonitorInfo) -> i32;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() { return false; }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut pid);
+        if pid == std::process::id() { return false; }
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(fg, class.as_mut_ptr(), 64);
+        if len > 0 {
+            let class = String::from_utf16_lossy(&class[..len as usize]);
+            if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
+                return false;
+            }
+        }
+        let mut r = Rect::default();
+        if GetWindowRect(fg, &mut r) == 0 { return false; }
+        let mon = MonitorFromWindow(fg, 2); // MONITOR_DEFAULTTONEAREST
+        if mon.is_null() { return false; }
+        let mut info = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            monitor: Rect::default(),
+            work: Rect::default(),
+            flags: 0,
+        };
+        if GetMonitorInfoW(mon, &mut info) == 0 { return false; }
+        let m = &info.monitor;
+        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+    }
+}
+
+#[cfg(not(windows))]
+fn foreground_fullscreen() -> bool { false }
+
+#[no_mangle]
+pub extern "C" fn fna_foreground_fullscreen() -> i32 {
+    if foreground_fullscreen() { 1 } else { 0 }
+}
+
 #[no_mangle]
 pub extern "C" fn fna_uninstall_menu() -> *mut c_char {
     match uninstall_menu() {

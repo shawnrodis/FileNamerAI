@@ -1,12 +1,17 @@
 [package]
 name = "filenamer_core"
-version = "1.4.12"
+version = "1.4.13"
 edition = "2021"
 license = "GPL-3.0-only"
 
 [lib]
 name = "filenamer_core"
 crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
 
 [dependencies]
 chrono = "0.4"

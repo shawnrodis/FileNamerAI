@@ -53,7 +53,13 @@ typedef _FnaMenuNative = ffi.Int32 Function();
 typedef _FnaMenuDart = int Function();
 
 class RustBridge {
-  static ffi.DynamicLibrary _open() {
+  static ffi.DynamicLibrary? _lib;
+
+  /// Cached: dlopen per FFI call was pure overhead (resolveBatch
+  /// and menu checks run on the UI thread).
+  static ffi.DynamicLibrary _open() => _lib ??= _openUncached();
+
+  static ffi.DynamicLibrary _openUncached() {
     if (Platform.isWindows) {
       return ffi.DynamicLibrary.open('filenamer_core.dll');
     }
@@ -181,6 +187,19 @@ class RustBridge {
     final result = _decode(json);
     if (result['ok'] != true) {
       throw StateError((result['error'] as String?) ?? 'Remove failed');
+    }
+  }
+
+  /// Another app fullscreen in the foreground (Windows)?
+  /// Auto-update restart deferral; false on macOS / any error.
+  static bool foregroundFullscreen() {
+    try {
+      final lib = _open();
+      final fn = lib.lookupFunction<_FnaMenuNative, _FnaMenuDart>(
+          'fna_foreground_fullscreen');
+      return fn() != 0;
+    } catch (_) {
+      return false;
     }
   }
 

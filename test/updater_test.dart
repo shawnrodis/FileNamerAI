@@ -263,12 +263,14 @@ void main() {
     final bat = windowsUpdateBatScript(
       pid: 1234,
       installerPath:
-          r'C:\Users\x\AppData\Local\Temp\FileNamerAI-Setup-v1.4.12.exe',
+          r'C:\Users\x\AppData\Local\Temp\FileNamerAI-Setup-v1.4.13.exe',
       installDir: r'C:\Users\x\AppData\Local\FileNamerAI',
       exePath:
           r'C:\Users\x\AppData\Local\FileNamerAI\filenamer_ai_flutter.exe',
       pendingMarker: r'C:\Users\x\pending.txt',
       installedMarker: r'C:\Users\x\installed.txt',
+      backupDir: r'C:\Users\x\AppData\Local\Temp\FileNamerAI-rollback',
+      expectedVersion: '1.4.13',
     );
 
     test('waits for the app, installs silently, relaunches', () {
@@ -278,17 +280,123 @@ void main() {
       expect(bat.contains('"%FNAI_INSTALLER%" /S /D=%FNAI_INSTDIR%'), isTrue);
       expect(bat.contains('start "" "%FNAI_EXE%"'), isTrue);
     });
-    test('marker promoted only on success, deleted on failure', () {
+    test('marker promoted only on proof, deleted on failure', () {
       expect(bat.contains('move /Y "%FNAI_PENDING%" "%FNAI_MARKER%"'),
           isTrue);
       expect(bat.contains('del "%FNAI_PENDING%"'), isTrue);
-      expect(bat.contains('if errorlevel 1 goto failed'), isTrue);
+      // Proof: exit code, exe present, version.txt at the
+      // expected version and changed from the old marker.
+      expect(bat.contains('set FNAI_RC=%ERRORLEVEL%'), isTrue);
+      expect(bat.contains('if not "%FNAI_RC%"=="0" goto failed'), isTrue);
+      expect(bat.contains('version.txt'), isTrue);
+      expect(
+          bat.contains('if not "%FNAI_NEWVER%"=="%FNAI_VERSION%" goto failed'),
+          isTrue);
+      expect(bat.contains('set "FNAI_VERSION=1.4.13"'), isTrue);
+    });
+    test('backs up first, rolls back on failure, keeps backup', () {
+      expect(
+          bat.contains(
+              'robocopy "%FNAI_INSTDIR%" "%FNAI_BACKUP%" /E'),
+          isTrue);
+      expect(
+          bat.contains(
+              'robocopy "%FNAI_BACKUP%" "%FNAI_INSTDIR%" /MIR'),
+          isTrue);
+      // Backup survives a proven install (first-launch guard).
+      final relaunch = bat.indexOf(':relaunch');
+      expect(bat.substring(relaunch).contains('rmdir'), isFalse);
     });
     test('paths safe/unsafe for embedding in a bat', () {
       expect(windowsPathSafeForBat(r'C:\Users\x\File Namer AI'), isTrue);
       expect(windowsPathSafeForBat(r'C:\Users\%USERNAME%\app'), isFalse);
       expect(windowsPathSafeForBat('C:\\Users\\"x"\\app'), isFalse);
       expect(windowsPathSafeForBat(''), isFalse);
+    });
+  });
+
+  group('fleet auto-update helpers', () {
+    test('check delay: 10 min, backoff, jitter bounds', () {
+      expect(updateCheckDelay(0, 0.5), const Duration(minutes: 10));
+      expect(updateCheckDelay(1, 0.5), const Duration(minutes: 10));
+      expect(updateCheckDelay(2, 0.5), const Duration(minutes: 20));
+      expect(updateCheckDelay(3, 0.5), const Duration(minutes: 40));
+      expect(updateCheckDelay(9, 0.5), const Duration(minutes: 60));
+      expect(updateCheckDelay(0, 0).inSeconds, 480);
+      expect(updateCheckDelay(0, 1).inSeconds, 720);
+    });
+    test('quiet window Tue-Sat 12:30-21:00 ET (EST and EDT)', () {
+      // Thu 2026-12-24 17:00 UTC = 12:00 EST: before window.
+      expect(inQuietRestartWindow(DateTime.utc(2026, 12, 24, 17)), isFalse);
+      // 18:00 UTC = 13:00 EST Thu: inside.
+      expect(inQuietRestartWindow(DateTime.utc(2026, 12, 24, 18)), isTrue);
+      // Fri 02:00 UTC = Thu 21:00 EST: window ended.
+      expect(inQuietRestartWindow(DateTime.utc(2026, 12, 25, 2)), isFalse);
+      // Sun 18:00 UTC = 13:00 EST Sun: not a work day.
+      expect(inQuietRestartWindow(DateTime.utc(2026, 12, 27, 18)), isFalse);
+      // Mon 18:00 UTC: not a work day.
+      expect(inQuietRestartWindow(DateTime.utc(2026, 12, 28, 18)), isFalse);
+      // Sat 18:00 UTC = 13:00 EST Sat: inside.
+      expect(inQuietRestartWindow(DateTime.utc(2026, 12, 26, 18)), isTrue);
+      // EDT: Thu 2026-07-02 17:00 UTC = 13:00 EDT: inside;
+      // 16:00 UTC = 12:00 EDT: before.
+      expect(inQuietRestartWindow(DateTime.utc(2026, 7, 2, 17)), isTrue);
+      expect(inQuietRestartWindow(DateTime.utc(2026, 7, 2, 16)), isFalse);
+    });
+    test('staged rollout: server first, others ~1h + spread', () {
+      expect(stagedDelayMinutes('fp', 'SERVER-SHAWNR'), 0);
+      final d = stagedDelayMinutes('fp', 'DESKTOP-SHAWNR');
+      expect(d, inInclusiveRange(60, 75));
+      expect(stagedDelayMinutes('fp', 'DESKTOP-SHAWNR'), d); // stable
+      expect(machineRole('SERVER-SHAWNR'), 'server');
+      expect(machineRole('BOSS MAC'), 'client');
+      final at = stagedEligibleAt(
+          '2026-12-24T00:00:00Z', 'fp', 'DESKTOP-SHAWNR');
+      expect(at, DateTime.utc(2026, 12, 24).add(Duration(minutes: d)));
+      expect(stagedEligibleAt('junk', 'fp', 'x'), isNull);
+    });
+    test('rate limit delay: retry-after, reset, cap', () {
+      final now = DateTime.utc(2026, 12, 24, 12);
+      expect(
+          rateLimitDelay(retryAfterSeconds: '90', nowUtc: now),
+          const Duration(seconds: 90));
+      expect(
+          rateLimitDelay(retryAfterSeconds: '99999', nowUtc: now),
+          const Duration(hours: 2));
+      final reset =
+          (now.add(const Duration(minutes: 30)).millisecondsSinceEpoch ~/ 1000)
+              .toString();
+      expect(rateLimitDelay(resetEpochSeconds: reset, nowUtc: now),
+          const Duration(minutes: 30, seconds: 5));
+      expect(rateLimitDelay(nowUtc: now), isNull);
+    });
+    test('first-launch guard: proceed once, then rollback', () {
+      expect(firstLaunchDecision(0), FirstLaunchDecision.proceed);
+      expect(firstLaunchDecision(1), FirstLaunchDecision.rollback);
+      expect(firstLaunchDecision(3), FirstLaunchDecision.rollback);
+    });
+    test('changelog excerpt strips markdown, caps length', () {
+      expect(changelogExcerpt('\n## **Automatic updates**\n\n- detail'),
+          'Automatic updates');
+      expect(changelogExcerpt(''), '');
+      expect(changelogExcerpt('x' * 300).length, 218);
+    });
+    test('rollback scripts restore the backup and relaunch', () {
+      final bat = windowsRollbackBatScript(
+        pid: 42,
+        installDir: r'C:\Users\x\AppData\Local\FileNamerAI',
+        exePath:
+            r'C:\Users\x\AppData\Local\FileNamerAI\filenamer_ai_flutter.exe',
+        backupDir: r'C:\Users\x\AppData\Local\Temp\FileNamerAI-rollback',
+      );
+      expect(bat.contains('robocopy "%FNAI_BACKUP%" "%FNAI_INSTDIR%" /MIR'),
+          isTrue);
+      expect(bat.contains('start "" "%FNAI_EXE%"'), isTrue);
+      expect(macRollbackHelperScript.contains(r'mv "$BACKUP" "$TARGET"'),
+          isTrue);
+      expect(macRollbackHelperScript.contains(r'\$'), isFalse);
+      // Install helper keeps the backup for the guard.
+      expect(macUpdateHelperScript.contains('kept until'), isTrue);
     });
   });
 }
