@@ -385,7 +385,7 @@ exit 0
 // an update is found, paced low-I/O with no window raise or
 // prompt over a fullscreen game; only the restart defers --
 // an operation already running, or a fullscreen foreground
-// app; no schedule wait -- swapping the staged verified
+// app -- swapping the staged verified
 // installer in at that moment), rollback on failed verify and on
 // crash-on-first-launch, one dismissible changelog toast after
 // a proven update. No toggles.

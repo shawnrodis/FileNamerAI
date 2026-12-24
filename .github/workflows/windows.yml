@@ -14,6 +14,8 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+      - name: Test Rust core
+        run: cargo test --manifest-path rust/Cargo.toml
       - name: Build Rust core (filenamer_core.dll)
         run: cargo build --release --manifest-path rust/Cargo.toml
       - name: Generate Windows runner and use repo app code
@@ -34,10 +36,11 @@ jobs:
         run: |
           Copy-Item -Force test/updater_test.dart app/test/updater_test.dart
           Copy-Item -Force test/diagnostics_test.dart app/test/diagnostics_test.dart
+          Copy-Item -Force test/batch_test.dart app/test/batch_test.dart
           Remove-Item -Force -ErrorAction SilentlyContinue app/test/widget_test.dart
           cd app
           flutter pub get
-          flutter test test/updater_test.dart test/diagnostics_test.dart
+          flutter test test/updater_test.dart test/diagnostics_test.dart test/batch_test.dart
       - name: Build Windows release
         run: |
           cd app

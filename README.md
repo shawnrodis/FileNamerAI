@@ -74,15 +74,25 @@ file data.
 
 ## Updates
 
-Patched 2026-12-24: v1.4.13 re-uploaded with the
-work-schedule restart deferral removed — a detected update
-now downloads, verifies, installs and relaunches right away
-at any hour. The only remaining restart deferrals are a
-rename/operation already running and a fullscreen app (the
-silent download still proceeds during a game). Note: a build
-installed before this patch still applies its old schedule
-wait to this one update — use Check for updates to install
-it immediately, after which no schedule applies.
+Patched 2026-12-24: speed only, same names out. Scanned-PDF
+OCR and Office documents stop reading once they have the
+4,000 characters naming actually uses, instead of OCR-ing
+every page or converting the whole file. Video dates are
+found by seeking through the file's box headers instead of
+reading the whole video into memory, photos get one EXIF
+parse instead of two, and photo/video batches propose four
+files at a time (documents still go to Ollama one at a
+time). Same v1.4.13, rebuilt in place; the in-app update
+check offers it as a patched build.
+
+Patched 2026-12-24: v1.4.13 re-uploaded with an unneeded
+restart deferral removed — a detected update now downloads,
+verifies, installs and relaunches right away. The only
+remaining restart deferrals are a rename/operation already
+running and a fullscreen app (the silent download still
+proceeds during a game). Note: a build installed before
+that patch still applies its old wait to that one update —
+use Check for updates to install it immediately.
 
 New in v1.4.13: updates are fully automatic. The app checks on
 opening and every ~10 minutes while open, and a newer version — or
@@ -91,7 +101,7 @@ SHA-256), installs silently, and relaunches with no button press.
 The download runs silently in the background at a reduced rate,
 even over a fullscreen game — no prompts, no focus steal; only
 the restart waits while a rename is running or another app is
-fullscreen (no schedule wait at any hour), and the verified
+fullscreen, and the verified
 installer is swapped in at that moment. If an
 install fails, or the new build crashes on its first launch, the
 old version is restored. A short note after an update says what

@@ -13,7 +13,7 @@
 use chrono::{Datelike, Timelike};
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -132,39 +132,42 @@ fn parse_exif_dt(s: &str) -> Option<chrono::NaiveDateTime> {
     None
 }
 
-/// True if the file has a real DateTimeOriginal EXIF tag (0x9003).
-/// Other EXIF date tags (0x9004 Digitized, 0x0132 DateTime) don't count —
-/// they're often just modification stamps on downloads/screenshots.
-fn has_datetime_original(path: &Path) -> bool {
+/// One EXIF parse answering both questions date naming asks:
+/// (has a real DateTimeOriginal tag 0x9003, best EXIF datetime).
+/// Other EXIF date tags (0x9004 Digitized, 0x0132 DateTime) don't count
+/// as "real" — they're often just modification stamps on downloads /
+/// screenshots — but they still serve as the datetime fallback, in
+/// that priority order. Previously this opened and parsed the file
+/// twice per photo (once per question).
+fn exif_info(path: &Path) -> (bool, Option<chrono::NaiveDateTime>) {
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
-        Err(_) => return false,
+        Err(_) => return (false, None),
     };
     let mut reader = BufReader::new(file);
-    match exif::Reader::new().read_from_container(&mut reader) {
-        Ok(exif) => exif.fields().any(|f| f.tag.number() == 0x9003),
-        Err(_) => false,
-    }
-}
-
-fn exif_datetime(path: &Path) -> Option<chrono::NaiveDateTime> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut reader = BufReader::new(file);
-    let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
+    let exif = match exif::Reader::new().read_from_container(&mut reader) {
+        Ok(e) => e,
+        Err(_) => return (false, None),
+    };
     // Match by tag NUMBER across every IFD: some writers store EXIF tags
     // (e.g. DateTimeOriginal) as plain TIFF tags instead of in the EXIF IFD.
     // 0x9003 = DateTimeOriginal, 0x9004 = DateTimeDigitized, 0x0132 = DateTime.
+    let mut has_original = false;
     let mut cands: Vec<(u8, String)> = Vec::new();
     for f in exif.fields() {
         match f.tag.number() {
-            0x9003 => cands.push((0, f.display_value().to_string())),
+            0x9003 => {
+                has_original = true;
+                cands.push((0, f.display_value().to_string()));
+            }
             0x9004 => cands.push((1, f.display_value().to_string())),
             0x0132 => cands.push((2, f.display_value().to_string())),
             _ => {}
         }
     }
     cands.sort_by_key(|(prio, _)| *prio);
-    cands.into_iter().find_map(|(_, s)| parse_exif_dt(&s))
+    let dt = cands.into_iter().find_map(|(_, s)| parse_exif_dt(&s));
+    (has_original, dt)
 }
 
 /// Best available timestamp: EXIF (photos) / embedded media date (videos),
@@ -187,7 +190,11 @@ fn best_datetime_with_settings(
     // - "always": truncate every candidate to :00.
     // - "never": keep full seconds for every candidate.
     // Applied before comparison so priority order is preserved.
-    let has_real_exif = !is_video && has_datetime_original(path);
+    let (has_real_exif, exif_dt) = if is_video {
+        (false, None)
+    } else {
+        exif_info(path)
+    };
     let truncate = match settings.seconds.as_str() {
         "always" => true,
         "never" => false,
@@ -206,7 +213,7 @@ fn best_datetime_with_settings(
         if let Some(dt) = mp4_creation_datetime(path) {
             primary.push((trunc(dt), "video media date"));
         }
-    } else if let Some(dt) = exif_datetime(path) {
+    } else if let Some(dt) = exif_dt {
         primary.push((trunc(dt), "EXIF date taken"));
     }
     let mut file_cands: Vec<(chrono::NaiveDateTime, &'static str)> = Vec::new();
@@ -316,41 +323,58 @@ fn collision_name(stem: &str, n: u32, style: &str) -> String {
     }
 }
 
-/// Iterate MP4 boxes: returns (type, content_start, next_pos).
-/// Handles 32-bit sizes, 64-bit largesize (size == 1), and size == 0 (to EOF).
-fn next_box(data: &[u8], pos: usize) -> Option<([u8; 4], usize, usize)> {
-    if pos + 8 > data.len() {
+/// One MP4 box header read by seeking: (type, content_start, box_end).
+/// Handles 32-bit sizes, 64-bit largesize (size == 1), and size == 0
+/// (to the end of the parent). A box that would run past its parent
+/// is invalid, exactly as the old in-memory walker treated it.
+fn read_box_header(
+    file: &mut std::fs::File,
+    pos: u64,
+    parent_end: u64,
+) -> Option<([u8; 4], u64, u64)> {
+    if pos.checked_add(8)? > parent_end {
         return None;
     }
-    let mut size = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?) as u64;
-    let typ: [u8; 4] = data[pos + 4..pos + 8].try_into().ok()?;
-    let mut header = 8usize;
+    let mut head = [0u8; 16];
+    file.seek(SeekFrom::Start(pos)).ok()?;
+    file.read_exact(&mut head[..8]).ok()?;
+    let mut size = u32::from_be_bytes(head[..4].try_into().ok()?) as u64;
+    let typ: [u8; 4] = head[4..8].try_into().ok()?;
+    let mut header = 8u64;
     if size == 1 {
-        if pos + 16 > data.len() {
+        if pos.checked_add(16)? > parent_end {
             return None;
         }
-        size = u64::from_be_bytes(data[pos + 8..pos + 16].try_into().ok()?);
+        file.read_exact(&mut head[8..16]).ok()?;
+        size = u64::from_be_bytes(head[8..16].try_into().ok()?);
         header = 16;
     } else if size == 0 {
-        size = (data.len() - pos) as u64;
+        size = parent_end - pos;
     }
-    if size < header as u64 {
+    if size < header {
         return None;
     }
-    let next = pos.checked_add(size as usize)?;
-    if next > data.len() {
+    let end = pos.checked_add(size)?;
+    if end > parent_end {
         return None;
     }
-    Some((typ, pos + header, next))
+    Some((typ, pos + header, end))
 }
 
-fn find_box_content<'a>(data: &'a [u8], want: &[u8; 4]) -> Option<&'a [u8]> {
-    let mut pos = 0;
-    while let Some((typ, content_start, next_pos)) = next_box(data, pos) {
+/// First child box of the given type inside [start, end), found by
+/// seeking over siblings — payload bytes are never read.
+fn find_child_box(
+    file: &mut std::fs::File,
+    start: u64,
+    end: u64,
+    want: &[u8; 4],
+) -> Option<(u64, u64)> {
+    let mut pos = start;
+    while let Some((typ, content_start, box_end)) = read_box_header(file, pos, end) {
         if &typ == want {
-            return Some(&data[content_start..next_pos]);
+            return Some((content_start, box_end));
         }
-        pos = next_pos;
+        pos = box_end;
     }
     None
 }
@@ -383,31 +407,32 @@ fn parse_box_time(body: &[u8]) -> Option<chrono::NaiveDateTime> {
 }
 
 /// Embedded creation time from an MP4/MOV/M4V/3GP: moov/mvhd first,
-/// then moov/trak/mdia/mdhd as fallback.
+/// then moov/trak/mdia/mdhd as fallback. Seek-based: only box
+/// headers and the few timestamp bytes are read, so a multi-GB
+/// video costs kilobytes of I/O instead of a whole-file read into
+/// RAM just to get its date.
 fn mp4_creation_datetime(path: &Path) -> Option<chrono::NaiveDateTime> {
-    let data = std::fs::read(path).ok()?;
-    let moov = find_box_content(&data, b"moov")?;
-    if let Some(mvhd) = find_box_content(moov, b"mvhd") {
-        if let Some(dt) = parse_box_time(mvhd) {
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let (moov_start, moov_end) = find_child_box(&mut file, 0, file_len, b"moov")?;
+    let read_time = |file: &mut std::fs::File, (cs, end): (u64, u64)| {
+        // parse_box_time needs at most the first 12 body bytes.
+        let want = (end - cs).min(32) as usize;
+        let mut body = vec![0u8; want];
+        file.seek(SeekFrom::Start(cs)).ok()?;
+        file.read_exact(&mut body).ok()?;
+        parse_box_time(&body)
+    };
+    if let Some(mvhd) = find_child_box(&mut file, moov_start, moov_end, b"mvhd") {
+        if let Some(dt) = read_time(&mut file, mvhd) {
             return Some(dt);
         }
     }
-    let mut pos = 0;
-    while let Some((typ, cs, next)) = next_box(moov, pos) {
-        if &typ == b"trak" {
-            let trak = &moov[cs..next];
-            if let Some(mdia) = find_box_content(trak, b"mdia") {
-                if let Some(mdhd) = find_box_content(mdia, b"mdhd") {
-                    if let Some(dt) = parse_box_time(mdhd) {
-                        return Some(dt);
-                    }
-                }
-            }
-            break; // first track is enough
-        }
-        pos = next;
-    }
-    None
+    // First track is enough.
+    let (trak_start, trak_end) = find_child_box(&mut file, moov_start, moov_end, b"trak")?;
+    let (mdia_start, mdia_end) = find_child_box(&mut file, trak_start, trak_end, b"mdia")?;
+    let mdhd = find_child_box(&mut file, mdia_start, mdia_end, b"mdhd")?;
+    read_time(&mut file, mdhd)
 }
 
 /// Unescape the XML entities found in Office document XML, including
@@ -454,12 +479,44 @@ fn unescape_xml_entities(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// Whitespace-normalize raw XML text: unescape entities, collapse
+/// each line's whitespace, drop empty lines.
+fn normalize_plain_text(raw: &str) -> String {
+    let unescaped = unescape_xml_entities(raw);
+    unescaped
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Strip XML tags from Office document XML, keeping paragraph/row breaks.
 /// Text nodes that were separated only by a tag get a space, so
 /// `<t>foo</t><t>bar</t>` becomes "foo bar", not "foobar".
+#[cfg(test)]
 fn xml_to_plain_text(xml: &str) -> String {
+    xml_plain_capped(xml, usize::MAX).0
+}
+
+/// `xml_to_plain_text` capped at `cap` chars, stopping the scan as
+/// soon as the normalized prefix is comfortably past the cap
+/// (cap + 64). Naming only ever reads the first MAX_CONTENT_CHARS
+/// chars, so converting a whole multi-MB document.xml to throw
+/// away everything past 4,000 was pure waste. The 64-char margin
+/// makes the first `cap` chars identical to the full conversion:
+/// anything a cut-off tag, entity, word, or whitespace-only line
+/// could still change lies past that margin (conversion is
+/// sequential, so later content can only append after the prefix
+/// already normalized). Returns (text, reached_cap), where
+/// reached_cap means the first `cap` chars are final and no more
+/// XML needs reading.
+fn xml_plain_capped(xml: &str, cap: usize) -> (String, bool) {
     let mut out = String::new();
     let mut rest = xml;
+    // Geometric checkpoints: normalizing the prefix at each one
+    // costs O(prefix) total, not O(n^2) on whitespace-heavy XML.
+    let mut next_check = 16_384usize.max(cap.saturating_mul(4));
     while let Some(lt) = rest.find('<') {
         out.push_str(&rest[..lt]);
         let after = &rest[lt + 1..];
@@ -490,63 +547,126 @@ fn xml_to_plain_text(xml: &str) -> String {
             out.push(' ');
         }
         rest = &after[gt + 1..];
+        if cap != usize::MAX && out.len() >= next_check {
+            let plain = normalize_plain_text(&out);
+            if plain.chars().count() >= cap + 64 {
+                return (plain.chars().take(cap).collect(), true);
+            }
+            next_check = next_check.saturating_mul(2);
+        }
     }
     out.push_str(rest);
-    let unescaped = unescape_xml_entities(&out);
-    unescaped
-        .lines()
-        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    let plain = normalize_plain_text(&out);
+    let reached = cap != usize::MAX && plain.chars().count() >= cap + 64;
+    (plain.chars().take(cap).collect(), reached)
 }
 
-fn read_zip_entry_text(path: &Path, entry: &str) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut archive = zip::ZipArchive::new(file).ok()?;
+/// Plain text (capped at `cap` chars) from one ZIP/XML entry,
+/// decompressing only until the cap is secured. Chunk sizes double
+/// so re-scanning the accumulated XML stays O(total read).
+/// Returns (text, decompressed bytes read) — the byte count is
+/// for tests/diagnostics proving the early stop.
+fn read_entry_plain_capped(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+    entry: &str,
+    cap: usize,
+) -> Option<(String, u64)> {
     let mut entry_file = archive.by_name(entry).ok()?;
-    let mut xml = String::new();
-    use std::io::Read as _;
-    entry_file.read_to_string(&mut xml).ok()?;
-    Some(xml)
+    let mut xml_bytes: Vec<u8> = Vec::new();
+    let mut chunk_len = 65_536usize;
+    loop {
+        let start = xml_bytes.len();
+        xml_bytes.resize(start + chunk_len, 0);
+        let n = entry_file.read(&mut xml_bytes[start..]).ok()?;
+        xml_bytes.truncate(start + n);
+        // A chunk can split a UTF-8 char; convert the valid prefix.
+        // Genuinely invalid UTF-8 fails the entry, as read_to_string
+        // did before.
+        let xml = match std::str::from_utf8(&xml_bytes) {
+            Ok(s) => s,
+            Err(e) if e.error_len().is_none() => {
+                std::str::from_utf8(&xml_bytes[..e.valid_up_to()]).ok()?
+            }
+            Err(_) => return None,
+        };
+        let (plain, reached) = xml_plain_capped(xml, cap);
+        if reached || n == 0 {
+            return Some((plain, xml_bytes.len() as u64));
+        }
+        chunk_len = chunk_len.saturating_mul(2);
+    }
 }
 
-fn zip_entry_names(path: &Path) -> Vec<String> {
-    let Ok(file) = std::fs::File::open(path) else {
-        return Vec::new();
-    };
-    let Ok(archive) = zip::ZipArchive::new(file) else {
-        return Vec::new();
-    };
-    archive.file_names().map(|s| s.to_string()).collect()
+/// Accumulates plain-text parts up to MAX_CONTENT_CHARS (the most
+/// naming ever reads), tracking the joined length including the
+/// "\n" separators so entry reads can cap at exactly what is
+/// still needed.
+struct CappedParts {
+    parts: Vec<String>,
+    joined_chars: usize,
+}
+impl CappedParts {
+    fn new() -> Self {
+        Self {
+            parts: Vec::new(),
+            joined_chars: 0,
+        }
+    }
+    /// Chars still wanted from the next part; 0 = stop reading.
+    fn remaining(&self) -> usize {
+        let sep = if self.parts.is_empty() { 0 } else { 1 };
+        MAX_CONTENT_CHARS.saturating_sub(self.joined_chars + sep)
+    }
+    fn push(&mut self, plain: String) {
+        if plain.trim().is_empty() {
+            return;
+        }
+        if !self.parts.is_empty() {
+            self.joined_chars += 1;
+        }
+        self.joined_chars += plain.chars().count();
+        self.parts.push(plain);
+    }
+    fn join(self) -> String {
+        self.parts.join("\n")
+    }
+}
+
+fn open_archive(path: &Path) -> Option<zip::ZipArchive<std::fs::File>> {
+    zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()
 }
 
 /// Plain text from one main ZIP/XML entry, plus any extra entries whose
 /// names start with one of `extra_prefixes` (e.g. DOCX headers/footers).
+/// Stops at MAX_CONTENT_CHARS: headers/footers are not even opened
+/// once the main entry already fills what naming reads.
 fn office_zip_text(path: &Path, main: &str, extra_prefixes: &[&str]) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(xml) = read_zip_entry_text(path, main) {
-        let plain = xml_to_plain_text(&xml);
-        if !plain.trim().is_empty() {
-            parts.push(plain);
-        }
+    let Some(mut archive) = open_archive(path) else {
+        return String::new();
+    };
+    let mut acc = CappedParts::new();
+    if let Some((plain, _)) = read_entry_plain_capped(&mut archive, main, acc.remaining()) {
+        acc.push(plain);
     }
-    if !extra_prefixes.is_empty() {
-        for name in zip_entry_names(path) {
+    if !extra_prefixes.is_empty() && acc.remaining() > 0 {
+        let names: Vec<String> = archive.file_names().map(|s| s.to_string()).collect();
+        for name in names {
+            if acc.remaining() == 0 {
+                break;
+            }
             if name != main
                 && name.ends_with(".xml")
                 && extra_prefixes.iter().any(|p| name.starts_with(p))
             {
-                if let Some(xml) = read_zip_entry_text(path, &name) {
-                    let plain = xml_to_plain_text(&xml);
-                    if !plain.trim().is_empty() {
-                        parts.push(plain);
-                    }
+                if let Some((plain, _)) =
+                    read_entry_plain_capped(&mut archive, &name, acc.remaining())
+                {
+                    acc.push(plain);
                 }
             }
         }
     }
-    parts.join("\n")
+    acc.join()
 }
 
 /// XLSX text: shared strings first (the actual cell text); fall back to
@@ -556,38 +676,48 @@ fn xlsx_text(path: &Path) -> String {
     if !shared.trim().is_empty() {
         return shared;
     }
-    let mut parts: Vec<String> = Vec::new();
-    let mut names = zip_entry_names(path);
+    let Some(mut archive) = open_archive(path) else {
+        return String::new();
+    };
+    let mut names: Vec<String> = archive.file_names().map(|s| s.to_string()).collect();
     names.sort();
+    let mut acc = CappedParts::new();
     for name in names {
+        if acc.remaining() == 0 {
+            break;
+        }
         if name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml") {
-            if let Some(xml) = read_zip_entry_text(path, &name) {
-                let plain = xml_to_plain_text(&xml);
-                if !plain.trim().is_empty() {
-                    parts.push(plain);
-                }
+            if let Some((plain, _)) =
+                read_entry_plain_capped(&mut archive, &name, acc.remaining())
+            {
+                acc.push(plain);
             }
         }
     }
-    parts.join("\n")
+    acc.join()
 }
 
-/// PPTX text: every slide, in slide order.
+/// PPTX text: slides in slide order, until MAX_CONTENT_CHARS.
 fn pptx_text(path: &Path) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let mut names = zip_entry_names(path);
+    let Some(mut archive) = open_archive(path) else {
+        return String::new();
+    };
+    let mut names: Vec<String> = archive.file_names().map(|s| s.to_string()).collect();
     names.sort();
+    let mut acc = CappedParts::new();
     for name in names {
+        if acc.remaining() == 0 {
+            break;
+        }
         if name.starts_with("ppt/slides/slide") && name.ends_with(".xml") {
-            if let Some(xml) = read_zip_entry_text(path, &name) {
-                let plain = xml_to_plain_text(&xml);
-                if !plain.trim().is_empty() {
-                    parts.push(plain);
-                }
+            if let Some((plain, _)) =
+                read_entry_plain_capped(&mut archive, &name, acc.remaining())
+            {
+                acc.push(plain);
             }
         }
     }
-    parts.join("\n")
+    acc.join()
 }
 
 /// Best available timestamp: EXIF (photos) / embedded media date (videos),
@@ -965,20 +1095,32 @@ fn ocr_image(cfg: &Config, image_bytes: &[u8]) -> Result<String, String> {
     Ok(text)
 }
 
-/// OCR a PDF: transcribe each embedded image (first page first) and
-/// join the results. Returns the combined transcribed text.
-fn ocr_pdf(cfg: &Config, path: &Path) -> Result<String, String> {
-    let images = extract_pdf_images(path);
-    if images.is_empty() {
-        return Err(
-            "No usable images found in this PDF (scanned pages must be JPEG).".into(),
-        );
-    }
-    let mut parts = Vec::new();
+/// OCR a PDF: transcribe embedded images (first page first) and
+/// join the results — but stop once MAX_CONTENT_CHARS chars are in
+/// hand. Naming truncates to that many chars anyway, so OCR-ing
+/// every page of a long scan was minutes of vision-model work
+/// thrown away. The first MAX_CONTENT_CHARS chars are identical
+/// to transcribing everything (pages only append). Split from
+/// ocr_pdf so tests can count page calls without a vision model.
+fn ocr_images_with<F>(images: &[Vec<u8>], mut ocr: F) -> Result<String, String>
+where
+    F: FnMut(&[u8]) -> Result<String, String>,
+{
+    let mut parts: Vec<String> = Vec::new();
+    let mut joined_chars = 0usize;
     let mut first_err: Option<String> = None;
-    for img in &images {
-        match ocr_image(cfg, img) {
-            Ok(t) => parts.push(t),
+    for img in images {
+        match ocr(img) {
+            Ok(t) => {
+                if !parts.is_empty() {
+                    joined_chars += 1; // the "\n" separator
+                }
+                joined_chars += t.chars().count();
+                parts.push(t);
+                if joined_chars >= MAX_CONTENT_CHARS {
+                    break;
+                }
+            }
             Err(e) => {
                 // A model-level failure (e.g. not pulled) means the
                 // rest won't work either — bail immediately.
@@ -1002,6 +1144,16 @@ fn ocr_pdf(cfg: &Config, path: &Path) -> Result<String, String> {
         return Err("OCR produced no text.".into());
     }
     Ok(combined)
+}
+
+fn ocr_pdf(cfg: &Config, path: &Path) -> Result<String, String> {
+    let images = extract_pdf_images(path);
+    if images.is_empty() {
+        return Err(
+            "No usable images found in this PDF (scanned pages must be JPEG).".into(),
+        );
+    }
+    ocr_images_with(&images, |img| ocr_image(cfg, img))
 }
 
 fn ask_ollama(cfg: &Config, path: &Path, content: &str, attempt: u32) -> Result<String, String> {
@@ -2077,6 +2229,306 @@ mod tests {
             vec![date_row(&dir, "Messenger_creation_8FB31831-5.jpg")],
         );
         assert_eq!(finals, vec!["11-12-26-12-19-00_1.jpg"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- 2026-12-24 optimization patch: early stops + seek dates ---
+
+    #[test]
+    fn ocr_stops_once_naming_has_enough_text() {
+        // 10 pages x 1,000 chars: naming truncates to 4,000, so
+        // pages 5-10 must never reach the vision model, and the
+        // first 4,000 chars must match transcribing everything.
+        let images = vec![vec![0u8; 1]; 10];
+        let mut calls = 0usize;
+        let out = ocr_images_with(&images, |_| {
+            calls += 1;
+            Ok("x".repeat(1000))
+        })
+        .unwrap();
+        assert_eq!(calls, 4);
+        let full = vec!["x".repeat(1000); 10].join("\n");
+        assert_eq!(
+            out.chars().take(MAX_CONTENT_CHARS).collect::<String>(),
+            full.chars().take(MAX_CONTENT_CHARS).collect::<String>()
+        );
+    }
+
+    #[test]
+    fn ocr_short_pages_all_attempted_and_blank_skipped() {
+        let images = vec![vec![0u8; 1]; 3];
+        let mut calls = 0usize;
+        let out = ocr_images_with(&images, |_| {
+            calls += 1;
+            if calls == 2 {
+                Err("Vision model returned no text for this image.".into())
+            } else {
+                Ok(format!("page {calls}"))
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(out, "page 1\npage 3");
+    }
+
+    #[test]
+    fn xml_capped_matches_full_conversion_prefix() {
+        // Entities (incl. doubly-escaped), whitespace-only lines,
+        // paragraph breaks — capped output must be the exact
+        // prefix of the full conversion.
+        let para = "<w:p><w:r><w:t>Alpha &amp; beta &amp;lt;tag&gt; &#65;&#x42;</w:t></w:r></w:p>\
+                    <w:p><w:r><w:t>   </w:t></w:r></w:p>\
+                    <w:p><w:r><w:t>gamma    delta</w:t></w:r></w:p>";
+        let xml = format!("<w:document>{}</w:document>", para.repeat(400));
+        let full = xml_to_plain_text(&xml);
+        for cap in [10usize, 100, 1000, MAX_CONTENT_CHARS] {
+            let (capped, reached) = xml_plain_capped(&xml, cap);
+            assert!(reached, "cap {cap} should be reached");
+            assert_eq!(
+                capped,
+                full.chars().take(cap).collect::<String>(),
+                "cap {cap}"
+            );
+        }
+        // Short XML: no early stop, full text returned.
+        let (capped, reached) = xml_plain_capped(para, MAX_CONTENT_CHARS);
+        assert!(!reached);
+        assert_eq!(capped, xml_to_plain_text(para));
+    }
+
+    fn write_zip(path: &Path, entries: &[(&str, String)]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, body) in entries {
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn office_stops_at_cap_and_skips_headers() {
+        let dir = fresh_dir("office-cap");
+        let para = "<w:p><w:r><w:t>Quarterly report body text here.</w:t></w:r></w:p>";
+        let document = format!("<w:document>{}</w:document>", para.repeat(3000));
+        let header = "<w:hdr><w:p><w:r><w:t>HEADERONLY</w:t></w:r></w:p></w:hdr>".to_string();
+        let path = dir.join("big.docx");
+        write_zip(
+            &path,
+            &[("word/document.xml", document.clone()), ("word/header1.xml", header)],
+        );
+        // Entry read itself stops early: ~190 KB of XML, first
+        // 64 KB chunk already secures the cap.
+        let mut archive = open_archive(&path).unwrap();
+        let (plain, bytes_read) =
+            read_entry_plain_capped(&mut archive, "word/document.xml", MAX_CONTENT_CHARS)
+                .unwrap();
+        assert_eq!(plain.chars().count(), MAX_CONTENT_CHARS);
+        assert!(
+            bytes_read <= 65_536,
+            "read {bytes_read} decompressed bytes, expected one chunk"
+        );
+        // Whole-document extraction: exact 4,000-char prefix of the
+        // old full conversion, header never appended.
+        let text = office_zip_text(&path, "word/document.xml", &["word/header"]);
+        assert_eq!(text.chars().count(), MAX_CONTENT_CHARS);
+        assert_eq!(
+            text,
+            xml_to_plain_text(&document)
+                .chars()
+                .take(MAX_CONTENT_CHARS)
+                .collect::<String>()
+        );
+        assert!(!text.contains("HEADERONLY"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn office_header_fills_when_main_is_short() {
+        let dir = fresh_dir("office-header");
+        let main_para = "<w:p><w:r><w:t>main body</w:t></w:r></w:p>";
+        let document = format!("<w:document>{}</w:document>", main_para.repeat(200));
+        let header_para = "<w:p><w:r><w:t>header words</w:t></w:r></w:p>";
+        let header = format!("<w:hdr>{}</w:hdr>", header_para.repeat(400));
+        let path = dir.join("small.docx");
+        write_zip(
+            &path,
+            &[("word/document.xml", document.clone()), ("word/header1.xml", header.clone())],
+        );
+        let text = office_zip_text(&path, "word/document.xml", &["word/header"]);
+        let expected_full = format!(
+            "{}\n{}",
+            xml_to_plain_text(&document),
+            xml_to_plain_text(&header)
+        );
+        assert_eq!(text.chars().count(), MAX_CONTENT_CHARS);
+        assert_eq!(
+            text,
+            expected_full.chars().take(MAX_CONTENT_CHARS).collect::<String>()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pptx_stops_after_enough_slides() {
+        let dir = fresh_dir("pptx-cap");
+        let slide = |word: &str| {
+            format!(
+                "<p:sld>{}</p:sld>",
+                format!("<a:p><a:r><a:t>{word} slide text</a:t></a:r></a:p>").repeat(400)
+            )
+        };
+        let path = dir.join("deck.pptx");
+        write_zip(
+            &path,
+            &[
+                ("ppt/slides/slide1.xml", slide("first")),
+                ("ppt/slides/slide2.xml", slide("secondonly")),
+            ],
+        );
+        let text = pptx_text(&path);
+        assert_eq!(text.chars().count(), MAX_CONTENT_CHARS);
+        assert!(!text.contains("secondonly"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn mp4_box(typ: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(typ);
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn mvhd_body(qt_creation: u32) -> Vec<u8> {
+        let mut body = vec![0u8; 100];
+        body[4..8].copy_from_slice(&qt_creation.to_be_bytes());
+        body
+    }
+
+    #[test]
+    fn mp4_date_seeks_over_huge_mdat() {
+        // Sparse 64 MB mdat with moov at the end: the date must be
+        // found by seeking, and match parse_box_time exactly.
+        let dir = fresh_dir("mp4-seek");
+        let path = dir.join("big.mp4");
+        let qt = 3_800_000_000u32; // a 2024 QuickTime-epoch time
+        let moov = mp4_box(b"moov", &mp4_box(b"mvhd", &mvhd_body(qt)));
+        let ftyp = mp4_box(b"ftyp", b"isom0000isom");
+        let mdat_len: u64 = 64 * 1024 * 1024;
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&ftyp).unwrap();
+        // mdat header with 64-bit largesize, payload left sparse.
+        f.write_all(&1u32.to_be_bytes()).unwrap();
+        f.write_all(b"mdat").unwrap();
+        f.write_all(&(mdat_len + 16).to_be_bytes()).unwrap();
+        f.seek(SeekFrom::Start(ftyp.len() as u64 + 16 + mdat_len))
+            .unwrap();
+        f.write_all(&moov).unwrap();
+        drop(f);
+        let expected = parse_box_time(&mvhd_body(qt)).unwrap();
+        assert_eq!(mp4_creation_datetime(&path), Some(expected));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mp4_date_falls_back_to_mdhd_and_rejects_truncated() {
+        let dir = fresh_dir("mp4-mdhd");
+        let qt = 3_700_000_000u32;
+        let mdia = mp4_box(b"mdia", &mp4_box(b"mdhd", &mvhd_body(qt)));
+        let trak = mp4_box(b"trak", &mdia);
+        // mvhd present but zero (unset) -> mdhd wins.
+        let mut moov_body = mp4_box(b"mvhd", &mvhd_body(0));
+        moov_body.extend_from_slice(&trak);
+        let path = dir.join("clip.mov");
+        std::fs::write(&path, mp4_box(b"moov", &moov_body)).unwrap();
+        assert_eq!(
+            mp4_creation_datetime(&path),
+            parse_box_time(&mvhd_body(qt))
+        );
+        // Box claiming to run past EOF: no date, no panic.
+        let bad = dir.join("bad.mp4");
+        let mut bytes = 999_999u32.to_be_bytes().to_vec();
+        bytes.extend_from_slice(b"moov");
+        std::fs::write(&bad, bytes).unwrap();
+        assert_eq!(mp4_creation_datetime(&bad), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Minimal little-endian TIFF with 0x0132 in IFD0 and,
+    /// optionally, 0x9003 in the Exif IFD.
+    fn tiff_bytes(with_original: bool) -> Vec<u8> {
+        fn u16le(v: &mut Vec<u8>, n: u16) {
+            v.extend_from_slice(&n.to_le_bytes());
+        }
+        fn u32le(v: &mut Vec<u8>, n: u32) {
+            v.extend_from_slice(&n.to_le_bytes());
+        }
+        // Layout: header 8, IFD0 at 8 (2 entries when with_original:
+        // 0x0132 + ExifIFD pointer; else 1), Exif IFD, then strings.
+        let ifd0_entries: u16 = if with_original { 2 } else { 1 };
+        let exif_ifd_off = 8 + 2 + 12 * ifd0_entries as u32 + 4;
+        let strings_off = if with_original {
+            exif_ifd_off + 2 + 12 + 4
+        } else {
+            exif_ifd_off
+        };
+        let mut v = Vec::new();
+        v.extend_from_slice(b"II");
+        u16le(&mut v, 42);
+        u32le(&mut v, 8);
+        u16le(&mut v, ifd0_entries);
+        // 0x0132 DateTime, ASCII x20 at strings_off
+        u16le(&mut v, 0x0132);
+        u16le(&mut v, 2);
+        u32le(&mut v, 20);
+        u32le(&mut v, strings_off);
+        if with_original {
+            // 0x8769 ExifIFD pointer, LONG x1
+            u16le(&mut v, 0x8769);
+            u16le(&mut v, 4);
+            u32le(&mut v, 1);
+            u32le(&mut v, exif_ifd_off);
+        }
+        u32le(&mut v, 0); // next IFD
+        if with_original {
+            u16le(&mut v, 1);
+            // 0x9003 DateTimeOriginal, ASCII x20 after first string
+            u16le(&mut v, 0x9003);
+            u16le(&mut v, 2);
+            u32le(&mut v, 20);
+            u32le(&mut v, strings_off + 20);
+            u32le(&mut v, 0);
+        }
+        v.extend_from_slice(b"2019:05:06 07:08:09\0");
+        if with_original {
+            v.extend_from_slice(b"2020:01:02 03:04:05\0");
+        }
+        v
+    }
+
+    #[test]
+    fn exif_info_single_parse_answers_both() {
+        let dir = fresh_dir("exif-info");
+        let with = dir.join("with.tif");
+        std::fs::write(&with, tiff_bytes(true)).unwrap();
+        let (has, dt) = exif_info(&with);
+        assert!(has, "DateTimeOriginal present");
+        assert_eq!(
+            dt,
+            chrono::NaiveDateTime::parse_from_str("2020-01-02 03:04:05", "%Y-%m-%d %H:%M:%S")
+                .ok()
+        );
+        let without = dir.join("without.tif");
+        std::fs::write(&without, tiff_bytes(false)).unwrap();
+        let (has, dt) = exif_info(&without);
+        assert!(!has, "only DateTime: not a real Date Taken");
+        assert_eq!(
+            dt,
+            chrono::NaiveDateTime::parse_from_str("2019-05-06 07:08:09", "%Y-%m-%d %H:%M:%S")
+                .ok()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

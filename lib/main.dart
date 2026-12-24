@@ -32,7 +32,7 @@
 // download, silent NSIS + relaunch on Windows, bundle-swap +
 // quarantine strip on macOS, rollback on failed install and on
 // crash-on-first-launch, fullscreen/busy restart deferral
-// (no schedule wait) with silent low-I/O background download/verify and
+// with silent low-I/O background download/verify and
 // no staged-rollout delay, manual Check/Reinstall bypasses
 // deferrals). AI OCR for image-only PDFs works via the Rust core
 // (Ollama vision model), with a Force AI OCR toggle in Settings.
@@ -64,6 +64,7 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import 'batch.dart';
 import 'diagnostics.dart';
 import 'rust_bridge.dart';
 import 'updater.dart';
@@ -823,7 +824,8 @@ Future<void> _quickRename(List<String> files) async {
         '${Platform.operatingSystemVersion}, ${files.length} file(s)');
     final configJson = jsonEncode(settings.toJson());
     final items = files.map((f) => FileItem(File(f))).toList();
-    for (final item in items) {
+    // Date-only batch: propose a few at a time (local I/O).
+    await runBounded(items, 4, (item) async {
       try {
         final result =
             await RustBridge.propose(item.file.path, configJson, 0);
@@ -843,7 +845,7 @@ Future<void> _quickRename(List<String> files) async {
         item.proposeError = true;
         log('left alone: ${item.baseName} ($e)');
       }
-    }
+    });
     final rows = items.map((item) {
       final kind = kindForExt(item.ext);
       final isDate = kind == FileKind.photo || kind == FileKind.video;
@@ -1538,7 +1540,7 @@ class _HomePageState extends State<HomePage>
     // extraction, and AI OCR for image-only PDFs work exactly like egui.
     try {
       item.status = 'Proposing…';
-      setState(() {});
+      if (mounted) setState(() {});
       final configJson = jsonEncode(settings.toJson());
       final result = await RustBridge.propose(
           item.file.path, configJson, reroll ? 1 : 0);
@@ -1580,7 +1582,20 @@ class _HomePageState extends State<HomePage>
       processing = true;
       renameDone = false;
     });
-    for (final item in toPropose) {
+    // Photos/videos are local date work — a few at a time.
+    // Documents go to the local Ollama model one at a time.
+    final dateItems = <FileItem>[];
+    final otherItems = <FileItem>[];
+    for (final i in toPropose) {
+      final kind = kindForExt(i.ext);
+      if (kind == FileKind.photo || kind == FileKind.video) {
+        dateItems.add(i);
+      } else {
+        otherItems.add(i);
+      }
+    }
+    await runBounded(dateItems, 4, (item) => _proposeOne(item));
+    for (final item in otherItems) {
       await _proposeOne(item);
     }
     await _resolveBatch();
@@ -1816,8 +1831,8 @@ class _HomePageState extends State<HomePage>
   // an update is found -- paced low-I/O, no window raise or
   // prompt over a fullscreen game -- and only the restart
   // defers while an operation is already running or another
-  // app is fullscreen (no schedule/calendar wait at any
-  // hour), swapping the staged verified installer in at that
+  // app is fullscreen, swapping the staged verified installer
+  // in at that
   // moment; the manual Check / Reinstall buttons bypass every
   // deferral except busy.
   // Failed verify installs nothing; a failed install rolls back
@@ -3345,7 +3360,7 @@ class _HomePageState extends State<HomePage>
       Text(
           'You\'re running v$appVersion. Updates are automatic: the app checks GitHub on opening and every ~10 minutes while open — that check is its only network call besides local Ollama; no files or names are uploaded. '
           '${Platform.isMacOS ? 'A found update downloads the disk image in-app (verified by name, size and SHA-256), swaps the app bundle in place, and relaunches — no press needed. If anything fails, the old version is restored.' : 'A found update downloads the installer in-app (verified by name, size and SHA-256), installs silently over this copy, and relaunches — no press needed. If anything fails, the old version is restored.'} '
-          'The download runs silently in the background at a reduced rate, even over a fullscreen game — no prompts, no focus steal; only the restart waits while an operation is already running or another app is fullscreen (no schedule wait at any hour), and the verified installer is swapped in at that moment.'),
+          'The download runs silently in the background at a reduced rate, even over a fullscreen game — no prompts, no focus steal; only the restart waits while an operation is already running or another app is fullscreen, and the verified installer is swapped in at that moment.'),
       const Text(
           'Check for updates and Reinstall / patch are the manual path: they install right away, skipping those waits. Reinstall / patch also repairs a broken install.'),
       if (updateManualPath != null) ...[
@@ -3657,7 +3672,7 @@ class _HomePageState extends State<HomePage>
           '• The Advanced photo/video naming section above can change any of these defaults.'),
       const SizedBox(height: 16),
       const Text(
-        'Notes: Mac build ships as a universal DMG since v1.4.5. Automatic update (v1.4.13): checks GitHub on opening and every ~10 minutes while open and installs itself — no press needed (silent installer on Windows, bundle swap on Mac, rollback if anything fails, restart waits while busy/fullscreen, no schedule wait). Check for updates and Reinstall / patch in Settings install right away. AI OCR for image-only PDFs now works via the Rust core (Ollama vision model), and file Created time works via Rust. Settings are saved on disk and reloaded on launch.',
+        'Notes: Mac build ships as a universal DMG since v1.4.5. Automatic update (v1.4.13): checks GitHub on opening and every ~10 minutes while open and installs itself — no press needed (silent installer on Windows, bundle swap on Mac, rollback if anything fails, restart waits while busy/fullscreen). Check for updates and Reinstall / patch in Settings install right away. AI OCR for image-only PDFs now works via the Rust core (Ollama vision model), and file Created time works via Rust. Settings are saved on disk and reloaded on launch.',
         style: TextStyle(color: navyMuted),
       ),
       ]),
