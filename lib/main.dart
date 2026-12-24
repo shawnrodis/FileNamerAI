@@ -1229,16 +1229,6 @@ class _HomePageState extends State<HomePage>
     await saveSettings(settings);
   }
 
-  @override
-  void dispose() {
-    _updateTimer?.cancel();
-    _deferTimer?.cancel();
-    _settingsSaveTimer?.cancel();
-    _tabs.dispose();
-    _settingsScroll.dispose();
-    super.dispose();
-  }
-
   /// Reconcile a pending update against the build actually
   /// running. Landed = helper promoted the marker, or (manual
   /// installer) the pending version is the running version.
@@ -2676,6 +2666,9 @@ class _HomePageState extends State<HomePage>
 
   @override
   void dispose() {
+    _updateTimer?.cancel();
+    _deferTimer?.cancel();
+    _settingsSaveTimer?.cancel();
     _tabs.dispose();
     _settingsScroll.dispose();
     super.dispose();
