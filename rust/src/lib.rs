@@ -1821,7 +1821,8 @@ pub extern "C" fn fna_install_menu(exe_path: *const c_char) -> *mut c_char {
 /// and ordinary maximized windows do not count: the foreground
 /// rect must cover its whole monitor. Checked only at the
 /// install gate, never polled. Non-Windows: always false
-/// (quiet-hours/busy/staged gates still apply there).
+/// (the busy gate still applies there; macOS probes
+/// fullscreen in Dart instead).
 #[cfg(windows)]
 fn foreground_fullscreen() -> bool {
     use std::ffi::c_void;

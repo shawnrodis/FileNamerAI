@@ -325,24 +325,6 @@ void main() {
       expect(updateCheckDelay(0, 0).inSeconds, 480);
       expect(updateCheckDelay(0, 1).inSeconds, 720);
     });
-    test('quiet window Tue-Sat 12:30-21:00 ET (EST and EDT)', () {
-      // Thu 2026-12-24 17:00 UTC = 12:00 EST: before window.
-      expect(inQuietRestartWindow(DateTime.utc(2026, 12, 24, 17)), isFalse);
-      // 18:00 UTC = 13:00 EST Thu: inside.
-      expect(inQuietRestartWindow(DateTime.utc(2026, 12, 24, 18)), isTrue);
-      // Fri 02:00 UTC = Thu 21:00 EST: window ended.
-      expect(inQuietRestartWindow(DateTime.utc(2026, 12, 25, 2)), isFalse);
-      // Sun 18:00 UTC = 13:00 EST Sun: not a work day.
-      expect(inQuietRestartWindow(DateTime.utc(2026, 12, 27, 18)), isFalse);
-      // Mon 18:00 UTC: not a work day.
-      expect(inQuietRestartWindow(DateTime.utc(2026, 12, 28, 18)), isFalse);
-      // Sat 18:00 UTC = 13:00 EST Sat: inside.
-      expect(inQuietRestartWindow(DateTime.utc(2026, 12, 26, 18)), isTrue);
-      // EDT: Thu 2026-07-02 17:00 UTC = 13:00 EDT: inside;
-      // 16:00 UTC = 12:00 EDT: before.
-      expect(inQuietRestartWindow(DateTime.utc(2026, 7, 2, 17)), isTrue);
-      expect(inQuietRestartWindow(DateTime.utc(2026, 7, 2, 16)), isFalse);
-    });
     test('machine role for the diagnostics line', () {
       expect(machineRole('SERVER-SHAWNR'), 'server');
       expect(machineRole('DESKTOP-SHAWNR'), 'client');

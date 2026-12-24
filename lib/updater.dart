@@ -384,9 +384,9 @@ exit 0
 // (download/verify runs silently in the background as soon as
 // an update is found, paced low-I/O with no window raise or
 // prompt over a fullscreen game; only the restart defers --
-// busy, fullscreen foreground, Tue-Sat 12:30-21:00 ET --
-// swapping the staged verified installer in at the safe
-// moment), rollback on failed verify and on
+// an operation already running, or a fullscreen foreground
+// app; no schedule wait -- swapping the staged verified
+// installer in at that moment), rollback on failed verify and on
 // crash-on-first-launch, one dismissible changelog toast after
 // a proven update. No toggles.
 
@@ -397,35 +397,6 @@ Duration updateCheckDelay(int failures, double jitter01) {
   final baseMin = failures <= 0 ? 10 : (10 << (failures - 1)).clamp(10, 60);
   final factor = 0.8 + 0.4 * jitter01.clamp(0.0, 1.0);
   return Duration(seconds: (baseMin * 60 * factor).round());
-}
-
-DateTime _nthSundayUtc(int year, int month, int n, int hourUtc) {
-  final first = DateTime.utc(year, month, 1);
-  final add = (7 - first.weekday) % 7;
-  return DateTime.utc(year, month, 1 + add + (n - 1) * 7, hourUtc);
-}
-
-/// US Eastern wall time for a UTC instant (DST: second Sunday of
-/// March 07:00 UTC to first Sunday of November 06:00 UTC).
-DateTime easternTime(DateTime utc) {
-  final u = utc.toUtc();
-  final dstStart = _nthSundayUtc(u.year, 3, 2, 7);
-  final dstEnd = _nthSundayUtc(u.year, 11, 1, 6);
-  final dst = !u.isBefore(dstStart) && u.isBefore(dstEnd);
-  return u.add(Duration(hours: dst ? -4 : -5));
-}
-
-/// Quiet restart window: Tue-Sat 12:30-21:00 Eastern (work
-/// hours). Only the automatic restart defers; download/verify
-/// proceeds in the background and stages. Manual installs
-/// bypass this.
-bool inQuietRestartWindow(DateTime nowUtc) {
-  final et = easternTime(nowUtc);
-  if (et.weekday < DateTime.tuesday || et.weekday > DateTime.saturday) {
-    return false;
-  }
-  final mins = et.hour * 60 + et.minute;
-  return mins >= 12 * 60 + 30 && mins < 21 * 60;
 }
 
 /// Machine role for the diagnostics line: a hostname

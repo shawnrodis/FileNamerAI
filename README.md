@@ -74,15 +74,25 @@ file data.
 
 ## Updates
 
+Patched 2026-12-24: v1.4.13 re-uploaded with the
+work-schedule restart deferral removed — a detected update
+now downloads, verifies, installs and relaunches right away
+at any hour. The only remaining restart deferrals are a
+rename/operation already running and a fullscreen app (the
+silent download still proceeds during a game). Note: a build
+installed before this patch still applies its old schedule
+wait to this one update — use Check for updates to install
+it immediately, after which no schedule applies.
+
 New in v1.4.13: updates are fully automatic. The app checks on
 opening and every ~10 minutes while open, and a newer version — or
 a same-version patched build — downloads, verifies (name, size,
 SHA-256), installs silently, and relaunches with no button press.
 The download runs silently in the background at a reduced rate,
 even over a fullscreen game — no prompts, no focus steal; only
-the restart waits while a rename is running, another app is
-fullscreen, or during work hours (Tue–Sat 12:30–21:00 ET), and
-the verified installer is swapped in at that safe moment. If an
+the restart waits while a rename is running or another app is
+fullscreen (no schedule wait at any hour), and the verified
+installer is swapped in at that moment. If an
 install fails, or the new build crashes on its first launch, the
 old version is restored. A short note after an update says what
 changed. Settings keeps **Check for updates** and

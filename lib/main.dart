@@ -31,8 +31,8 @@
 // detection via asset fingerprint, SHA-256-verified streamed
 // download, silent NSIS + relaunch on Windows, bundle-swap +
 // quarantine strip on macOS, rollback on failed install and on
-// crash-on-first-launch, quiet/fullscreen/busy restart
-// deferral with silent low-I/O background download/verify and
+// crash-on-first-launch, fullscreen/busy restart deferral
+// (no schedule wait) with silent low-I/O background download/verify and
 // no staged-rollout delay, manual Check/Reinstall bypasses
 // deferrals). AI OCR for image-only PDFs works via the Rust core
 // (Ollama vision model), with a Force AI OCR toggle in Settings.
@@ -1815,9 +1815,9 @@ class _HomePageState extends State<HomePage>
   // download/verify runs silently in the background as soon as
   // an update is found -- paced low-I/O, no window raise or
   // prompt over a fullscreen game -- and only the restart
-  // defers while busy, while another app is fullscreen, or
-  // during quiet hours Tue-Sat 12:30-21:00 ET,
-  // swapping the staged verified installer in at the safe
+  // defers while an operation is already running or another
+  // app is fullscreen (no schedule/calendar wait at any
+  // hour), swapping the staged verified installer in at that
   // moment; the manual Check / Reinstall buttons bypass every
   // deferral except busy.
   // Failed verify installs nothing; a failed install rolls back
@@ -2091,10 +2091,10 @@ class _HomePageState extends State<HomePage>
         Timer(wait, () => _maybeInstall(manual: manual || _manualPending));
   }
 
-  /// Busy always defers (even manual). Fullscreen and
-  /// quiet-hours gates are checked after download/verify, so
-  /// the download runs silently in the background while they
-  /// apply and only the restart waits.
+  /// Busy (an operation already running) always defers (even
+  /// manual). The fullscreen gate is checked after
+  /// download/verify, so the download runs silently in the
+  /// background while it applies and only the restart waits.
   Future<void> _maybeInstall({bool manual = false}) async {
     if (updateTag == null || updateDownloading) return;
     if (_updateBusy) {
@@ -2113,7 +2113,7 @@ class _HomePageState extends State<HomePage>
   // path for a broken install, and the manual fallback when an
   // automatic update fails. A newer release simply updates; an
   // older one is refused so a reinstall can never downgrade.
-  // Manual: bypasses quiet / fullscreen restart gates.
+  // Manual: bypasses the fullscreen restart gate.
   Future<void> _reinstallPatch() async {
     if (updateChecking || updateDownloading) return;
     setState(() {
@@ -2169,7 +2169,7 @@ class _HomePageState extends State<HomePage>
     try {
       dest = File(p.join(Directory.systemTemp.path, updateAssetName));
       // Reuse an already-verified download (restart deferred
-      // by fullscreen/quiet hours after downloading) instead of
+      // by fullscreen after downloading) instead of
       // fetching the installer again; re-verify from disk.
       if (_verifiedFingerprint == updateFingerprint &&
           await dest.exists() &&
@@ -2190,7 +2190,6 @@ class _HomePageState extends State<HomePage>
       // verified installer stays staged for the safe moment.
       // Manual installs bypass all but busy.
       if (auto) {
-        final now = DateTime.now().toUtc();
         String? reason;
         var wait = const Duration(minutes: 2);
         if (processing || ollamaBusy || _capturing) {
@@ -2198,9 +2197,6 @@ class _HomePageState extends State<HomePage>
           wait = const Duration(minutes: 1);
         } else if (await _isFullscreen()) {
           reason = 'fullscreen app in foreground';
-        } else if (inQuietRestartWindow(now)) {
-          reason = 'quiet hours Tue–Sat 12:30–21:00 ET';
-          wait = const Duration(minutes: 15);
         }
         if (reason != null) {
           setState(() => updateDownloading = false);
@@ -3349,7 +3345,7 @@ class _HomePageState extends State<HomePage>
       Text(
           'You\'re running v$appVersion. Updates are automatic: the app checks GitHub on opening and every ~10 minutes while open — that check is its only network call besides local Ollama; no files or names are uploaded. '
           '${Platform.isMacOS ? 'A found update downloads the disk image in-app (verified by name, size and SHA-256), swaps the app bundle in place, and relaunches — no press needed. If anything fails, the old version is restored.' : 'A found update downloads the installer in-app (verified by name, size and SHA-256), installs silently over this copy, and relaunches — no press needed. If anything fails, the old version is restored.'} '
-          'The download runs silently in the background at a reduced rate, even over a fullscreen game — no prompts, no focus steal; only the restart waits while you are busy, another app is fullscreen, or during work hours (Tue–Sat 12:30–21:00 ET), and the verified installer is swapped in at that safe moment.'),
+          'The download runs silently in the background at a reduced rate, even over a fullscreen game — no prompts, no focus steal; only the restart waits while an operation is already running or another app is fullscreen (no schedule wait at any hour), and the verified installer is swapped in at that moment.'),
       const Text(
           'Check for updates and Reinstall / patch are the manual path: they install right away, skipping those waits. Reinstall / patch also repairs a broken install.'),
       if (updateManualPath != null) ...[
@@ -3661,7 +3657,7 @@ class _HomePageState extends State<HomePage>
           '• The Advanced photo/video naming section above can change any of these defaults.'),
       const SizedBox(height: 16),
       const Text(
-        'Notes: Mac build ships as a universal DMG since v1.4.5. Automatic update (v1.4.13): checks GitHub on opening and every ~10 minutes while open and installs itself — no press needed (silent installer on Windows, bundle swap on Mac, rollback if anything fails, restart waits while busy/fullscreen/work hours). Check for updates and Reinstall / patch in Settings install right away. AI OCR for image-only PDFs now works via the Rust core (Ollama vision model), and file Created time works via Rust. Settings are saved on disk and reloaded on launch.',
+        'Notes: Mac build ships as a universal DMG since v1.4.5. Automatic update (v1.4.13): checks GitHub on opening and every ~10 minutes while open and installs itself — no press needed (silent installer on Windows, bundle swap on Mac, rollback if anything fails, restart waits while busy/fullscreen, no schedule wait). Check for updates and Reinstall / patch in Settings install right away. AI OCR for image-only PDFs now works via the Rust core (Ollama vision model), and file Created time works via Rust. Settings are saved on disk and reloaded on launch.',
         style: TextStyle(color: navyMuted),
       ),
       ]),
