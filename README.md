@@ -87,6 +87,9 @@ changed. Settings keeps **Check for updates** and
 **Reinstall / patch** as the manual path; they install right away,
 skipping the waits. The status line in the footer and Settings
 shows the version, machine role, last check, and result.
+The update download also streams to disk instead of sitting in
+memory, settings save once after typing instead of per
+keystroke, and the Windows installer is about 25% smaller.
 
 Patch (2026-12-21): Windows icon is now backgroundless — just
 the artwork, no dark square behind it, on the exe, installer,
