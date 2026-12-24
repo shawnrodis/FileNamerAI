@@ -1836,6 +1836,7 @@ fn foreground_fullscreen() -> bool {
         work: Rect,
         flags: u32,
     }
+    #[link(name = "user32")]
     extern "system" {
         fn GetForegroundWindow() -> Hwnd;
         fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
