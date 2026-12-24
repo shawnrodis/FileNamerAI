@@ -74,6 +74,12 @@ file data.
 
 ## Updates
 
+Patched 2026-12-24: text files stop at what naming uses too —
+.txt/.md/.log and unknown files are read only up to the first
+4,000 characters instead of whole, so a huge log costs a few
+kilobytes of reading. Same names out. Same v1.4.13, rebuilt
+in place; the in-app update check offers it as a patched build.
+
 Patched 2026-12-24: speed only, same names out. Scanned-PDF
 OCR and Office documents stop reading once they have the
 4,000 characters naming actually uses, instead of OCR-ing

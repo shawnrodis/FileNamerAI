@@ -720,6 +720,71 @@ fn pptx_text(path: &Path) -> String {
     acc.join()
 }
 
+/// First MAX_CONTENT_CHARS chars of a text file, reading only
+/// as much of the file as that takes. Naming never looks past
+/// 4,000 chars, so reading a multi-GB .log (or an unknown file
+/// that turns out to be huge) whole just to keep the first
+/// 4,000 chars was pure waste. Output is identical to
+/// `read_to_string(path)` truncated to MAX_CONTENT_CHARS for
+/// every file whose first 4,000 chars are valid UTF-8 —
+/// including multi-byte chars split across chunk boundaries.
+/// Invalid UTF-8 inside those 4,000 chars errors exactly like
+/// read_to_string; invalid bytes past them are never read.
+/// Returns (text, bytes read) — the byte count is for
+/// tests/diagnostics proving the early stop.
+fn read_text_capped(path: &Path) -> std::io::Result<(String, u64)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut text = String::new();
+    let mut chars = 0usize;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut bytes_read = 0u64;
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    };
+    loop {
+        let mut chunk = [0u8; 8192];
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            // EOF with a dangling partial char is invalid UTF-8,
+            // same as read_to_string.
+            if pending.is_empty() {
+                return Ok((text, bytes_read));
+            }
+            return Err(invalid());
+        }
+        bytes_read += n as u64;
+        pending.extend_from_slice(&chunk[..n]);
+        // Decode the valid prefix; a chunk can split a char, so
+        // an incomplete tail stays pending for the next chunk.
+        let (valid, rest, bad) = match std::str::from_utf8(&pending) {
+            Ok(_) => (pending.len(), 0, false),
+            Err(e) => (
+                e.valid_up_to(),
+                pending.len() - e.valid_up_to(),
+                e.error_len().is_some(),
+            ),
+        };
+        // SAFETY of unwrap: `valid` is a UTF-8 boundary by
+        // construction (valid_up_to, or the whole buffer).
+        let piece = std::str::from_utf8(&pending[..valid]).unwrap();
+        chars += piece.chars().count();
+        text.push_str(piece);
+        if chars >= MAX_CONTENT_CHARS {
+            return Ok((
+                text.chars().take(MAX_CONTENT_CHARS).collect(),
+                bytes_read,
+            ));
+        }
+        if bad {
+            return Err(invalid());
+        }
+        pending.drain(..pending.len() - rest);
+    }
+}
+
 /// Best available timestamp: EXIF (photos) / embedded media date (videos),
 /// then file Created, then Modified, then now.
 // Default-settings entry point, used by tests; production paths go
@@ -786,9 +851,10 @@ fn extract_content_with_config(
             Ok(Extracted::Text(text))
         }
         "txt" | "md" | "markdown" | "csv" | "log" | "json" | "xml" | "html" | "htm" => {
-            let text =
-                std::fs::read_to_string(path).map_err(|e| format!("Couldn't read file: {e}"))?;
-            let text: String = text.chars().take(MAX_CONTENT_CHARS).collect();
+            // Capped prefix read: naming uses the first 4,000
+            // chars only, so a huge log is not read whole.
+            let (text, _) = read_text_capped(path)
+                .map_err(|e| format!("Couldn't read file: {e}"))?;
             if text.trim().is_empty() {
                 return Err("The file is empty.".into());
             }
@@ -811,8 +877,7 @@ fn extract_content_with_config(
             // date-based naming from the file's own dates, like
             // photos/videos (earliest of created/modified, via
             // best_datetime).
-            if let Ok(text) = std::fs::read_to_string(path) {
-                let text: String = text.chars().take(MAX_CONTENT_CHARS).collect();
+            if let Ok((text, _)) = read_text_capped(path) {
                 if !text.trim().is_empty() {
                     return Ok(Extracted::Text(text));
                 }
@@ -2528,6 +2593,97 @@ mod tests {
             dt,
             chrono::NaiveDateTime::parse_from_str("2019-05-06 07:08:09", "%Y-%m-%d %H:%M:%S")
                 .ok()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn extracted_text(path: &Path) -> Result<String, String> {
+        match extract_content(path)? {
+            Extracted::Text(t) => Ok(t),
+            Extracted::DateTime(..) => Err("date naming".into()),
+        }
+    }
+
+    #[test]
+    fn text_reads_stop_at_4000_chars() {
+        let dir = fresh_dir("text-cap");
+        // A 1 MB log: same first 4,000 chars as the old whole
+        // read, but only a chunk or two actually read.
+        let big = dir.join("big.log");
+        std::fs::write(&big, "x".repeat(1_000_000)).unwrap();
+        let (text, bytes) = read_text_capped(&big).unwrap();
+        assert_eq!(text, "x".repeat(MAX_CONTENT_CHARS));
+        assert!(bytes <= 16_384, "read {bytes} bytes of a 1 MB log");
+        assert_eq!(extracted_text(&big).unwrap(), text);
+        // Unknown extension gets the same capped read.
+        let unknown = dir.join("big.unknownext");
+        std::fs::write(&unknown, "y".repeat(1_000_000)).unwrap();
+        assert_eq!(
+            extracted_text(&unknown).unwrap(),
+            "y".repeat(MAX_CONTENT_CHARS)
+        );
+        // Short files are untouched, BOM included.
+        let small = dir.join("small.md");
+        std::fs::write(&small, "\u{feff}Hello world").unwrap();
+        assert_eq!(extracted_text(&small).unwrap(), "\u{feff}Hello world");
+        // Whitespace past the cap still reads as empty, exactly
+        // like truncating the whole file did.
+        let blank = dir.join("blank.txt");
+        std::fs::write(&blank, format!("{}real text", " ".repeat(5000))).unwrap();
+        assert_eq!(extracted_text(&blank).unwrap_err(), "The file is empty.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_cap_handles_multibyte_boundaries() {
+        let dir = fresh_dir("text-cap-utf8");
+        // 3-byte chars: one is split across the 8 KiB chunk
+        // boundary (2730 * 3 = 8190) inside the capped prefix.
+        let euros = dir.join("euros.txt");
+        std::fs::write(&euros, "€".repeat(5000)).unwrap();
+        assert_eq!(
+            extracted_text(&euros).unwrap(),
+            "€".repeat(MAX_CONTENT_CHARS)
+        );
+        // The 4,000th char is multi-byte; nothing past it leaks in.
+        let edge = dir.join("edge.md");
+        std::fs::write(&edge, format!("{}é{}", "a".repeat(3999), "b".repeat(100)))
+            .unwrap();
+        let text = extracted_text(&edge).unwrap();
+        assert_eq!(text.chars().count(), MAX_CONTENT_CHARS);
+        assert!(text.ends_with('é'));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_cap_invalid_utf8_rules() {
+        let dir = fresh_dir("text-cap-invalid");
+        // Invalid inside the first 4,000 chars: same failure as
+        // read_to_string (error for .txt, date fallback unknown).
+        let bad = dir.join("bad.txt");
+        std::fs::write(&bad, b"hello \xff world").unwrap();
+        assert!(extracted_text(&bad)
+            .unwrap_err()
+            .starts_with("Couldn't read file:"));
+        let bad_unknown = dir.join("bad.unknownext");
+        std::fs::write(&bad_unknown, b"hello \xff world").unwrap();
+        assert!(matches!(
+            extract_content(&bad_unknown).unwrap(),
+            Extracted::DateTime(..)
+        ));
+        // A dangling partial char at EOF is invalid too.
+        let dangling = dir.join("dangling.log");
+        std::fs::write(&dangling, b"abc\xc3").unwrap();
+        assert!(read_text_capped(&dangling).is_err());
+        // Invalid bytes past the 4,000 chars naming uses are
+        // never read, so they no longer fail the file.
+        let late = dir.join("late.log");
+        let mut bytes = "z".repeat(5000).into_bytes();
+        bytes.push(0xff);
+        std::fs::write(&late, bytes).unwrap();
+        assert_eq!(
+            extracted_text(&late).unwrap(),
+            "z".repeat(MAX_CONTENT_CHARS)
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
