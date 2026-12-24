@@ -1202,7 +1202,7 @@ class _HomePageState extends State<HomePage>
         _changelogNotes = _updateState.changelogNotes;
         _changelogFingerprint = _updateState.changelogFingerprint;
       });
-      _checkUpdates();
+      _checkUpdates(fresh: true);
       // First-launch proof: the window is up and settings
       // loaded, so this build works. Arm the changelog toast,
       // drop the rollback backup, clear the pending record.
@@ -1815,8 +1815,8 @@ class _HomePageState extends State<HomePage>
   // download/verify runs silently in the background as soon as
   // an update is found -- paced low-I/O, no window raise or
   // prompt over a fullscreen game -- and only the restart
-  // defers while busy, while another app is fullscreen
-  // (Windows), or during quiet hours Tue-Sat 12:30-21:00 ET,
+  // defers while busy, while another app is fullscreen, or
+  // during quiet hours Tue-Sat 12:30-21:00 ET,
   // swapping the staged verified installer in at the safe
   // moment; the manual Check / Reinstall buttons bypass every
   // deferral except busy.
@@ -1937,7 +1937,7 @@ class _HomePageState extends State<HomePage>
 
   /// Automatic (opening + periodic) and manual check. A found
   /// update installs itself; manual only changes deferrals.
-  Future<void> _checkUpdates({bool manual = false}) async {
+  Future<void> _checkUpdates({bool manual = false, bool fresh = false}) async {
     if (updateChecking || updateDownloading) return;
     _updateTimer?.cancel();
     setState(() {
@@ -1946,7 +1946,9 @@ class _HomePageState extends State<HomePage>
     });
     _lastCheckAt = DateTime.now();
     try {
-      final latest = await _fetchLatestRelease(manual: manual);
+      // Opening check fetches fresh: a 304 there would strand an
+      // update found (and deferred) in a previous session.
+      final latest = await _fetchLatestRelease(manual: manual || fresh);
       _updateFailures = 0;
       if (latest == null) {
         // 304: nothing changed since the last check.
@@ -2045,6 +2047,33 @@ class _HomePageState extends State<HomePage>
       if (mounted) setState(() => updateChecking = false);
     }
     _scheduleNextCheck();
+  }
+
+  /// Best-effort fullscreen probe: an automatic restart must
+  /// not pop over a fullscreen game/video. Windows reads the
+  /// foreground window in the Rust core; macOS compares the
+  /// frontmost app's window to the desktop bounds. Any probe
+  /// failure reads as not-fullscreen, so updates never wedge.
+  Future<bool> _isFullscreen() async {
+    try {
+      if (Platform.isWindows) return RustBridge.foregroundFullscreen();
+      if (Platform.isMacOS) {
+        const script = 'tell application "System Events" to set frontApp '
+            'to first application process whose frontmost is true\n'
+            'if name of frontApp is "FileNamerAI" then return "false"\n'
+            'if name of frontApp is "filenamer_ai_flutter" then return "false"\n'
+            'tell application "Finder" to set db to bounds of window of desktop\n'
+            'tell application "System Events" to set wb to '
+            '(position of window 1 of frontApp) & (size of window 1 of frontApp)\n'
+            'if (item 3 of wb) >= (item 3 of db) and '
+            '(item 4 of wb) >= (item 4 of db) then return "true"\n'
+            'return "false"';
+        final r = await Process.run('osascript', ['-e', script])
+            .timeout(const Duration(seconds: 10));
+        return r.stdout.toString().trim() == 'true';
+      }
+    } catch (_) {}
+    return false;
   }
 
   void _deferInstall(String reason, Duration wait, {bool manual = false}) {
@@ -2167,7 +2196,7 @@ class _HomePageState extends State<HomePage>
         if (processing || ollamaBusy || _capturing) {
           reason = 'another operation is running';
           wait = const Duration(minutes: 1);
-        } else if (RustBridge.foregroundFullscreen()) {
+        } else if (await _isFullscreen()) {
           reason = 'fullscreen app in foreground';
         } else if (inQuietRestartWindow(now)) {
           reason = 'quiet hours Tue–Sat 12:30–21:00 ET';

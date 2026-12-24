@@ -93,6 +93,13 @@ The update download also streams to disk instead of sitting in
 memory, settings save once after typing instead of per
 keystroke, and the Windows installer is about 25% smaller.
 
+Patched (2026-12-24): auto-update audit fixes — the restart now
+also waits out a fullscreen app on macOS (not just Windows),
+and the opening check always fetches fresh so an update found
+and deferred in a previous session cannot be stranded by a
+cached ETag. Same v1.4.13, rebuilt in place; the in-app update
+check offers it as a patched build.
+
 Patched (2026-12-24): removed the staged-rollout delay — updates
 now download as soon as they are found on every machine, with no
 server-first hour wait. Same v1.4.13, rebuilt in place; the
