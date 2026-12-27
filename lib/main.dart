@@ -1257,6 +1257,18 @@ class _HomePageState extends State<HomePage>
   bool _capturing = false;
   String _shotStatus = '';
   String _diagStatus = '';
+  final DateTime _sessionStart = DateTime.now();
+  bool _sessionEndLogged = false;
+
+  /// One session-end line with reason + duration, whichever
+  /// exit path fires first (dispose, detached, update exit).
+  void _logSessionEnd(String reason) {
+    if (_sessionEndLogged) return;
+    _sessionEndLogged = true;
+    diag.log('session end: reason=$reason '
+        'duration=${DateTime.now().difference(_sessionStart).inSeconds}s');
+    diag.flush();
+  }
 
   // The banner reports an update in flight (downloading /
   // restart-deferred / manual fallback); there is no Dismiss —
@@ -1305,6 +1317,9 @@ class _HomePageState extends State<HomePage>
     diag.log('lifecycle: ${state.name}');
     diag.flush();
     if (state == AppLifecycleState.resumed) _logDisplay('resumed');
+    if (state == AppLifecycleState.detached) {
+      _logSessionEnd('lifecycle-detached');
+    }
   }
 
   @override
@@ -1319,6 +1334,8 @@ class _HomePageState extends State<HomePage>
           'exe ${p.basename(Platform.resolvedExecutable)}, '
           'locale ${Platform.localeName}, '
           '${Platform.numberOfProcessors} cpu(s), '
+          'rust core ${() { try { return RustBridge.version(); } catch (_) { return 'not loaded'; } }()}, '
+          'gpu=not-exposed-by-flutter, '
           '${widget.initialPaths.length} file(s) passed in');
       _logDisplay('startup');
       diag.flush();
@@ -1532,7 +1549,7 @@ class _HomePageState extends State<HomePage>
         exit(0);
       }
     } catch (e) {
-      diag.log('update rollback failed to spawn: $e');
+      diag.log('update rollback failed to spawn: $e [${errorCodeOf(e)}]');
       diag.flush();
     }
   }
@@ -1868,7 +1885,7 @@ class _HomePageState extends State<HomePage>
       });
       _setLog('Done: 1 renamed • 0 failed.');
     } catch (e) {
-      diag.log('rename failed: ${item.baseName} ($e)');
+      diag.log('rename failed: ${item.baseName} ($e) [${errorCodeOf(e)}]');
       diag.flush();
       item.status = 'Rename failed: $e';
       setState(() {
@@ -1954,7 +1971,7 @@ class _HomePageState extends State<HomePage>
         renamed++;
       } catch (e) {
         item.status = 'Rename failed: $e';
-        diag.log('rename failed: ${item.baseName} ($e)');
+        diag.log('rename failed: ${item.baseName} ($e) [${errorCodeOf(e)}]');
         failed++;
       }
     }
@@ -2204,7 +2221,9 @@ class _HomePageState extends State<HomePage>
           _lastLoggedResult = _updateResult;
           diag.log('update check ($checkTrigger, '
               '${checkSw.elapsedMilliseconds} ms): latest v$tag, '
-              'running v$appVersion, $_updateResult');
+              'running v$appVersion, $_updateResult, '
+              'latest ${shortFingerprint(fingerprint)}, '
+              'installed ${shortFingerprint(_updateState.installedFingerprint)}');
           diag.flush();
         }
         setState(() {
@@ -2220,7 +2239,7 @@ class _HomePageState extends State<HomePage>
       final retry = _rateLimitWait ??
           updateCheckDelay(_updateFailures, 0.5);
       _updateResult = 'check failed, retry in ~${retry.inMinutes} min';
-      diag.log('update check failed ($checkTrigger, ${checkSw.elapsedMilliseconds} ms): $msg; retry in ~${retry.inMinutes} min');
+      diag.log('update check failed ($checkTrigger, ${checkSw.elapsedMilliseconds} ms): $msg [${errorCodeOf(e)}]; retry in ~${retry.inMinutes} min');
       diag.flush();
       setState(() => updateStatus =
           'Could not check for updates ($msg). Retrying in ~${retry.inMinutes} min.');
@@ -2586,7 +2605,9 @@ class _HomePageState extends State<HomePage>
         });
         _updateResult = 'installing v$updateTag, will relaunch';
         diag.log('update install: silent Windows installer handed '
-            'off, quitting to install and relaunch');
+            'off, quitting to install and relaunch, '
+            '${shortFingerprint(updateFingerprint)}');
+        _logSessionEnd('update-install');
         diag.flush();
         await Process.start('cmd', ['/C', bat.path],
             mode: ProcessStartMode.detached);
@@ -2730,7 +2751,9 @@ class _HomePageState extends State<HomePage>
       });
       _updateResult = 'installing v$updateTag, will relaunch';
       diag.log('update install: macOS bundle swap handed off, '
-          'quitting to install and relaunch');
+          'quitting to install and relaunch, '
+          '${shortFingerprint(updateFingerprint)}');
+      _logSessionEnd('update-install');
       diag.flush();
       await Process.start(
         '/bin/sh',
@@ -2927,7 +2950,7 @@ class _HomePageState extends State<HomePage>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    diag.log('window closing (dispose)');
+    _logSessionEnd('dispose');
     diag.flush();
     _updateTimer?.cancel();
     _deferTimer?.cancel();
