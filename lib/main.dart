@@ -2827,6 +2827,37 @@ class _HomePageState extends State<HomePage>
     }
   }
 
+  /// Open a prefilled GitHub issue with the recent log tail.
+  /// Nothing is sent by the app (no token, no API call): the
+  /// user reviews/edits the form in the browser and submits.
+  /// Windows uses rundll32, not cmd /c start, so the query
+  /// string's & cannot split the command.
+  Future<void> _sendDiagnosticsLog() async {
+    try {
+      final url = buildSendLogIssueUrl(
+        repo: 'shawnrodis/FileNamerAI',
+        appName: 'File Namer AI',
+        version: appVersion,
+        os: Platform.operatingSystem,
+        logText: redactSensitive(diag.readAll()),
+      );
+      if (Platform.isWindows) {
+        await Process.start(
+            'rundll32', ['url.dll,FileProtocolHandler', url]);
+      } else if (Platform.isMacOS) {
+        await Process.start('open', [url]);
+      } else {
+        await Process.start('xdg-open', [url]);
+      }
+      diag.log('send log: opened prefilled GitHub issue');
+      setState(() => _diagStatus =
+          'Opened a prefilled GitHub issue — review the log '
+          'there, then submit.');
+    } catch (e) {
+      setState(() => _diagStatus = 'Could not open GitHub issue: $e');
+    }
+  }
+
   Future<void> _openDiagnosticsLog() async {
     try {
       diag.flush();
@@ -3852,6 +3883,11 @@ class _HomePageState extends State<HomePage>
           onPressed: _openDiagnosticsLog,
           icon: const Icon(Icons.description),
           label: const Text('Open log'),
+        ),
+        ElevatedButton.icon(
+          onPressed: _sendDiagnosticsLog,
+          icon: const Icon(Icons.send),
+          label: const Text('Send log'),
         ),
       ]),
       if (_diagStatus.isNotEmpty) Text(_diagStatus),
