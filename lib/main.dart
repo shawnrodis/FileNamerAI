@@ -38,8 +38,13 @@
 // (Ollama vision model), with a Force AI OCR toggle in Settings.
 // Diagnostics: rotating log in the app-support folder (Settings >
 // Diagnostics, on by default, Copy log / Open log) covering
-// startup, updates, rename batches, Ollama results, and quick
-// rename — basenames only, never file contents. Windows right-click menu
+// startup/display, lifecycle, settings keys changed, updates,
+// rename batches, Ollama results with durations, and quick
+// rename — basenames only, never file contents, profile paths
+// redacted. Uncaught Dart/Flutter errors and Rust panics write
+// a timestamped FileNamerAI-crash-<timestamp>.log (version,
+// error, stack/backtrace, recent log tail, never overwritten,
+// throttled) into the real Downloads folder. Windows right-click menu
 // install/remove is implemented via per-user HKCU reg commands. File "Created" time is NOT exposed by Dart's FileStat
 // on all platforms, so the earliest-timestamp rule uses EXIF DateTimeOriginal
 // + file Modified here; on Windows that is usually the closest available
@@ -367,6 +372,23 @@ Future<void> saveSettings(Settings s) async {
   try {
     final encoded = jsonEncode(s.toJson());
     if (encoded == _lastSavedSettings) return; // unchanged: no write
+    // Log which settings changed — keys only, never values
+    // (prefix/suffix/URL can be personal). The first save after
+    // load has no baseline diff worth logging.
+    if (_lastSavedSettings.isNotEmpty) {
+      try {
+        final before =
+            jsonDecode(_lastSavedSettings) as Map<String, dynamic>;
+        final after = s.toJson();
+        final changed = [
+          for (final k in after.keys)
+            if (before[k] != after[k]) k
+        ];
+        if (changed.isNotEmpty) {
+          diag.log('settings changed: ${changed.join(', ')}');
+        }
+      } catch (_) {}
+    }
     _lastSavedSettings = encoded;
     await _writeAtomic(await _settingsFile(), encoded);
   } catch (_) {}
@@ -395,7 +417,59 @@ Future<void> _initDiagnostics(Settings s) async {
   try {
     diag.init(await _diagnosticsFile(),
         loggingEnabled: s.diagnosticsLogging);
+    // Tell the Rust core where Downloads and this log are, so a
+    // Rust panic writes its crash report there with the log
+    // tail. Best effort: the core resolves Downloads itself
+    // (Known Folder) if this never runs.
+    RustBridge.setCrashContext(resolveDownloadsDir().path, diag.path);
   } catch (_) {}
+}
+
+// ------------------------------------------------------------ crashes
+//
+// Uncaught Dart/Flutter errors write a timestamped crash file
+// to the real Downloads folder (never overwritten, throttled,
+// redacted) and a line in the diagnostics log. Rust panics do
+// the same from the core's panic hook. Logging a crash must
+// never crash the crash handler: everything here swallows.
+
+final CrashThrottle _crashThrottle = CrashThrottle();
+
+void _reportCrash(String kind, Object error, StackTrace? stack) {
+  try {
+    final signature = '$kind:${error.runtimeType}:$error';
+    if (!_crashThrottle.allow(
+        signature.length > 200 ? signature.substring(0, 200) : signature,
+        DateTime.now())) {
+      return;
+    }
+    diag.flush();
+    final file = writeCrashReport(
+      dir: resolveDownloadsDir(),
+      appName: 'FileNamerAI',
+      version: appVersion,
+      kind: kind,
+      error: error,
+      stack: stack,
+      logTail: diag.enabled ? diag.tail() : '',
+    );
+    diag.log(file != null
+        ? 'crash report written to Downloads: '
+            '${p.basename(file.path)} ($kind: $error)'
+        : 'crash ($kind: $error); crash report could not be written');
+    diag.flush();
+  } catch (_) {}
+}
+
+void _installCrashHandlers() {
+  FlutterError.onError = (details) {
+    _reportCrash('flutter error', details.exception, details.stack);
+    FlutterError.presentError(details);
+  };
+  ui.PlatformDispatcher.instance.onError = (error, stack) {
+    _reportCrash('uncaught error', error, stack);
+    return true;
+  };
 }
 
 // ------------------------------------------------------- update state
@@ -820,8 +894,10 @@ Future<void> _quickRename(List<String> files) async {
   try {
     final settings = await loadSettings();
     await _initDiagnostics(settings);
+    final sw = Stopwatch()..start();
     log('start v$appVersion on ${Platform.operatingSystem} '
-        '${Platform.operatingSystemVersion}, ${files.length} file(s)');
+        '${Platform.operatingSystemVersion}, ${files.length} file(s) '
+        'via Explorer quick rename');
     final configJson = jsonEncode(settings.toJson());
     final items = files.map((f) => FileItem(File(f))).toList();
     // Date-only batch: propose a few at a time (local I/O).
@@ -884,7 +960,7 @@ Future<void> _quickRename(List<String> files) async {
         log('rename failed: ${item.baseName} ($e)');
       }
     }
-    log('done: $renamed of ${items.length} renamed');
+    log('done: $renamed of ${items.length} renamed in ${sw.elapsedMilliseconds} ms');
   } catch (e) {
     log('failed: $e');
   }
@@ -892,6 +968,14 @@ Future<void> _quickRename(List<String> files) async {
 }
 
 Future<void> main(List<String> args) async {
+  WidgetsFlutterBinding.ensureInitialized();
+  _installCrashHandlers();
+  await runZonedGuarded(() => _mainInner(args), (error, stack) {
+    _reportCrash('uncaught zone error', error, stack);
+  });
+}
+
+Future<void> _mainInner(List<String> args) async {
   // Right-click (and any shell launch) passes file paths as arguments.
   // Flutter desktop delivers them via main's args; fall back to
   // Platform.executableArguments as well, in case the engine route
@@ -921,6 +1005,14 @@ Future<void> main(List<String> args) async {
       }
     }
     if (media.isNotEmpty) await _quickRename(media);
+    if (rest.isNotEmpty) {
+      // Non-media files from the verb open the window for review;
+      // diag may not be initialised yet on this path, so this
+      // only lands when quick rename already initialised it.
+      diag.log('explorer verb: ${rest.length} non-media file(s) '
+          'opened in the window for review');
+      diag.flush();
+    }
     if (rest.isEmpty) exit(0);
     files = rest;
   }
@@ -1110,7 +1202,7 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   Settings settings = Settings();
   final List<FileItem> items = [];
   bool processing = false;
@@ -1178,15 +1270,57 @@ class _HomePageState extends State<HomePage>
       _changelogVersion.isNotEmpty &&
       _changelogFingerprint != _updateState.dismissedChangelogFingerprint;
 
+  String _lastDisplayLog = '';
+  DateTime _lastDisplayLogAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  // Display/DPI snapshot for the log: logical size, physical
+  // size, device pixel ratio. Throttled and change-only, so a
+  // window drag does not flood the log.
+  void _logDisplay(String why) {
+    try {
+      final view = ui.PlatformDispatcher.instance.views.first;
+      final logical = view.physicalSize / view.devicePixelRatio;
+      final line = 'display ($why): '
+          '${logical.width.round()}x${logical.height.round()} logical, '
+          '${view.physicalSize.width.round()}x'
+          '${view.physicalSize.height.round()} physical, '
+          'dpr ${view.devicePixelRatio.toStringAsFixed(2)}';
+      final now = DateTime.now();
+      if (line == _lastDisplayLog ||
+          now.difference(_lastDisplayLogAt) <
+              const Duration(seconds: 5)) {
+        return;
+      }
+      _lastDisplayLog = line;
+      _lastDisplayLogAt = now;
+      diag.log(line);
+    } catch (_) {}
+  }
+
+  @override
+  void didChangeMetrics() => _logDisplay('metrics changed');
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    diag.log('lifecycle: ${state.name}');
+    diag.flush();
+    if (state == AppLifecycleState.resumed) _logDisplay('resumed');
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _tabs = TabController(length: 2, vsync: this);
     loadSettings().then((s) async {
       await _initDiagnostics(s);
       diag.log('startup v$appVersion on ${Platform.operatingSystem} '
           '${Platform.operatingSystemVersion}, '
+          'exe ${p.basename(Platform.resolvedExecutable)}, '
+          'locale ${Platform.localeName}, '
+          '${Platform.numberOfProcessors} cpu(s), '
           '${widget.initialPaths.length} file(s) passed in');
+      _logDisplay('startup');
       diag.flush();
       if (!mounted) return;
       setState(() {
@@ -1204,7 +1338,7 @@ class _HomePageState extends State<HomePage>
         _changelogNotes = _updateState.changelogNotes;
         _changelogFingerprint = _updateState.changelogFingerprint;
       });
-      _checkUpdates(fresh: true);
+      _checkUpdates(fresh: true, trigger: 'opening');
       // First-launch proof: the window is up and settings
       // loaded, so this build works. Arm the changelog toast,
       // drop the rollback backup, clear the pending record.
@@ -1419,10 +1553,13 @@ class _HomePageState extends State<HomePage>
       ollamaBusy = true;
       ollamaStatus = 'Checking…';
     });
+    final sw = Stopwatch()..start();
     try {
       final models = await RustBridge.checkModels(settings.ollamaUrl);
-      diag.log('ollama check ok: ${models.length} model(s) installed '
-          '(${models.join(', ')})');
+      diag.log('ollama check ok in ${sw.elapsedMilliseconds} ms: '
+          '${models.length} model(s) installed '
+          '(${models.join(', ')}); configured model '
+          '${settings.model}, vision ${settings.visionModel}');
       diag.flush();
       setState(() {
         ollamaModels = models;
@@ -1430,7 +1567,7 @@ class _HomePageState extends State<HomePage>
         ollamaSetupLog = '';
       });
     } catch (e) {
-      diag.log('ollama check failed: $e');
+      diag.log('ollama check failed after ${sw.elapsedMilliseconds} ms: $e');
       diag.flush();
       setState(() {
         ollamaStatus = 'Ollama not running / not installed';
@@ -1481,14 +1618,16 @@ class _HomePageState extends State<HomePage>
       ollamaBusy = true;
       ollamaSetupLog = 'Pulling $model…';
     });
+    final sw = Stopwatch()..start();
     try {
       await RustBridge.pullModel(settings.ollamaUrl, model);
-      diag.log('ollama pull ok: model $model');
+      diag.log('ollama pull ok: model $model in '
+          '${(sw.elapsedMilliseconds / 1000).toStringAsFixed(1)} s');
       diag.flush();
       setState(() => ollamaSetupLog = 'Pulled $model.');
       await _checkOllama();
     } catch (e) {
-      diag.log('ollama pull failed: model $model ($e)');
+      diag.log('ollama pull failed: model $model after ${sw.elapsedMilliseconds} ms ($e)');
       diag.flush();
       setState(() => ollamaSetupLog = 'Pull failed: $e');
     }
@@ -1522,6 +1661,9 @@ class _HomePageState extends State<HomePage>
       added.add(item);
     }
     setState(() {});
+    diag.log('files added: ${added.length} of ${paths.length} '
+        '(${paths.length - added.length} duplicate/missing), '
+        '${items.length} in list');
     _setLog(added.isNotEmpty ? 'Added ${added.length} file(s).' : 'No new files added.');
     return added;
   }
@@ -1538,6 +1680,7 @@ class _HomePageState extends State<HomePage>
     // (rust/src/lib.rs, extracted from the egui app) via FFI — not
     // from Dart logic. That is what makes file Created time, PDF/Office
     // extraction, and AI OCR for image-only PDFs work exactly like egui.
+    final sw = Stopwatch()..start();
     try {
       item.status = 'Proposing…';
       if (mounted) setState(() {});
@@ -1553,21 +1696,24 @@ class _HomePageState extends State<HomePage>
       } else if (kind == 'document') {
         item.proposed = result['proposed'] as String? ?? '';
         diag.log('ollama naming ok: model ${settings.model}, '
-            '${item.baseName}${reroll ? ' (re-roll)' : ''}');
+            '${item.baseName}${reroll ? ' (re-roll)' : ''} in '
+            '${sw.elapsedMilliseconds} ms');
         item.status = reroll ? 'Re-rolled' : 'AI named';
         item.source = item.status;
         item.proposeError = false;
       } else {
         item.proposed = item.stem;
         diag.log('propose failed: ${item.baseName} '
-            '(${(result['error'] as String?) ?? kind})');
+            '(${(result['error'] as String?) ?? kind}) after '
+            '${sw.elapsedMilliseconds} ms');
         item.status = (result['error'] as String?) ?? 'Naming failed';
         item.source = '';
         item.proposeError = true;
       }
     } catch (e) {
       item.proposed = item.stem;
-      diag.log('propose failed: ${item.baseName} ($e)');
+      diag.log('propose failed: ${item.baseName} ($e) after '
+          '${sw.elapsedMilliseconds} ms');
       item.status = 'Error: $e';
       item.source = '';
       item.proposeError = true;
@@ -1578,6 +1724,7 @@ class _HomePageState extends State<HomePage>
 
   Future<void> _proposeItems(List<FileItem> toPropose) async {
     if (toPropose.isEmpty) return;
+    final batchSw = Stopwatch()..start();
     setState(() {
       processing = true;
       renameDone = false;
@@ -1611,8 +1758,11 @@ class _HomePageState extends State<HomePage>
         .length;
     final alreadyNamed = items.where((i) => i.alreadyCorrect).length;
     final errors = items.where((i) => i.proposeError).length;
-    diag.log('propose batch: ${items.length} file(s), $toRename to '
-        'rename, $alreadyNamed already named, $errors error(s)');
+    diag.log('propose batch: ${toPropose.length} proposed '
+        '(${dateItems.length} date, ${otherItems.length} document) '
+        'in ${batchSw.elapsedMilliseconds} ms; ${items.length} '
+        'file(s) in list, $toRename to rename, $alreadyNamed '
+        'already named, $errors error(s)');
     diag.flush();
     if (toRename == 0 && alreadyNamed > 0 && errors == 0) {
       _setLog(
@@ -1671,6 +1821,8 @@ class _HomePageState extends State<HomePage>
         }
       }
     } catch (e) {
+      diag.log('collision resolution failed: $e');
+      diag.flush();
       _setLog('Collision resolution failed ($e) — final names are the proposed names.');
     }
   }
@@ -1730,6 +1882,7 @@ class _HomePageState extends State<HomePage>
   }
 
   Future<void> _renameAll() async {
+    final sw = Stopwatch()..start();
     var renamed = 0;
     var failed = 0;
     var skipped = 0;
@@ -1811,8 +1964,9 @@ class _HomePageState extends State<HomePage>
       lastFailed = failed;
       renameDone = true;
     });
-    diag.log('rename batch done: $renamed renamed, $failed failed, '
-        '$skipped skipped');
+    diag.log('rename batch done: $renamed renamed, $failed failed'
+        '${blockedDuplicates ? ' (incl. duplicate-name blocks)' : ''}, '
+        '$skipped skipped, in ${sw.elapsedMilliseconds} ms');
     diag.flush();
     _setLog('Done: $renamed renamed • $failed failed. (Skipped: $skipped.)'
         '${blockedDuplicates ? ' Duplicate final names were blocked, not overwritten.' : ''}');
@@ -1952,8 +2106,17 @@ class _HomePageState extends State<HomePage>
 
   /// Automatic (opening + periodic) and manual check. A found
   /// update installs itself; manual only changes deferrals.
-  Future<void> _checkUpdates({bool manual = false, bool fresh = false}) async {
-    if (updateChecking || updateDownloading) return;
+  Future<void> _checkUpdates(
+      {bool manual = false,
+      bool fresh = false,
+      String trigger = 'periodic'}) async {
+    if (updateChecking || updateDownloading) {
+      diag.log('update check skipped ($trigger): '
+          '${updateDownloading ? 'download in progress' : 'check already running'}');
+      return;
+    }
+    final checkSw = Stopwatch()..start();
+    final checkTrigger = manual ? 'manual' : trigger;
     _updateTimer?.cancel();
     setState(() {
       updateChecking = true;
@@ -2015,8 +2178,13 @@ class _HomePageState extends State<HomePage>
             : patched
                 ? 'patched build v$tag found'
                 : 'v$tag found';
-        diag.log('update check: latest v$tag, running v$appVersion, '
-            '${patched ? 'patched build' : 'newer version'}'
+        diag.log('update check ($checkTrigger, '
+            '${checkSw.elapsedMilliseconds} ms): latest v$tag, '
+            'running v$appVersion, '
+            '${patched ? 'patched build' : 'newer version'}, '
+            'asset ${latest.expected} '
+            '${(latest.asset['size'] as int?) ?? 0} bytes, '
+            'digest ${((latest.asset['digest'] as String?) ?? '').length > 19 ? ((latest.asset['digest'] as String).substring(0, 19)) : (latest.asset['digest'] ?? 'none')}'
             '${blocked ? ' (auto blocked after failures)' : manual ? ' (manual)' : ' — installing automatically'}');
         diag.flush();
         setState(() => updateStatus = blocked
@@ -2034,8 +2202,9 @@ class _HomePageState extends State<HomePage>
         // noise, the status line carries the steady state.
         if (_lastLoggedResult != _updateResult || manual) {
           _lastLoggedResult = _updateResult;
-          diag.log('update check: latest v$tag, running v$appVersion, '
-              '$_updateResult');
+          diag.log('update check ($checkTrigger, '
+              '${checkSw.elapsedMilliseconds} ms): latest v$tag, '
+              'running v$appVersion, $_updateResult');
           diag.flush();
         }
         setState(() {
@@ -2051,7 +2220,7 @@ class _HomePageState extends State<HomePage>
       final retry = _rateLimitWait ??
           updateCheckDelay(_updateFailures, 0.5);
       _updateResult = 'check failed, retry in ~${retry.inMinutes} min';
-      diag.log('update check failed: $msg; retry in ~${retry.inMinutes} min');
+      diag.log('update check failed ($checkTrigger, ${checkSw.elapsedMilliseconds} ms): $msg; retry in ~${retry.inMinutes} min');
       diag.flush();
       setState(() => updateStatus =
           'Could not check for updates ($msg). Retrying in ~${retry.inMinutes} min.');
@@ -2130,6 +2299,7 @@ class _HomePageState extends State<HomePage>
   // older one is refused so a reinstall can never downgrade.
   // Manual: bypasses the fullscreen restart gate.
   Future<void> _reinstallPatch() async {
+    diag.log('reinstall/patch requested (manual)');
     if (updateChecking || updateDownloading) return;
     setState(() {
       updateChecking = true;
@@ -2181,6 +2351,9 @@ class _HomePageState extends State<HomePage>
     });
     File? dest;
     var verified = false;
+    final downloadSw = Stopwatch()..start();
+    diag.log('update download start: $updateAssetName '
+        '($updateAssetSize bytes, ${auto ? 'automatic, paced' : 'manual'})');
     try {
       dest = File(p.join(Directory.systemTemp.path, updateAssetName));
       // Reuse an already-verified download (restart deferred
@@ -2197,7 +2370,8 @@ class _HomePageState extends State<HomePage>
       verified = true;
       _verifiedFingerprint = updateFingerprint;
       diag.log('update download verified: $updateAssetName '
-          '($updateAssetSize bytes, SHA-256 ok), installing v$updateTag');
+          '($updateAssetSize bytes, SHA-256 ok) in '
+          '${downloadSw.elapsedMilliseconds} ms, installing v$updateTag');
       diag.flush();
       // Restart gates (automatic only), checked after
       // download/verify: the download already ran silently in
@@ -2239,7 +2413,7 @@ class _HomePageState extends State<HomePage>
       }
     } catch (e) {
       final msg = e is StateError ? e.message : '$e';
-      diag.log('update download/install failed: $msg');
+      diag.log('update download/install failed after ${downloadSw.elapsedMilliseconds} ms: $msg');
       diag.flush();
       if (!verified) {
         // Bad download: never reuse it, install nothing, keep
@@ -2678,13 +2852,15 @@ class _HomePageState extends State<HomePage>
     if (!Platform.isWindows) return;
     try {
       final installed = RustBridge.menuInstalled();
+      diag.log('explorer menu check: ${installed ? 'installed' : 'not installed'}');
       setState(() {
         menuInstalled = installed;
         menuStatus = installed
             ? 'Right-click menu: installed.'
             : 'Right-click menu: not installed.';
       });
-    } catch (_) {
+    } catch (e) {
+      diag.log('explorer menu check failed: $e');
       setState(() => menuStatus = 'Right-click menu: could not check.');
     }
   }
@@ -2693,9 +2869,12 @@ class _HomePageState extends State<HomePage>
     if (!Platform.isWindows) return;
     try {
       await RustBridge.installMenu(Platform.resolvedExecutable);
+      diag.log('explorer menu installed');
+      diag.flush();
       setState(() => menuStatus = 'Right-click menu: installed.');
       await _checkMenu();
     } catch (e) {
+      diag.log('explorer menu install failed: $e');
       setState(() => menuStatus = 'Right-click menu: failed to install ($e).');
     }
   }
@@ -2704,15 +2883,21 @@ class _HomePageState extends State<HomePage>
     if (!Platform.isWindows) return;
     try {
       await RustBridge.uninstallMenu();
+      diag.log('explorer menu removed');
+      diag.flush();
       setState(() => menuStatus = 'Right-click menu: removed.');
       await _checkMenu();
     } catch (e) {
+      diag.log('explorer menu remove failed: $e');
       setState(() => menuStatus = 'Right-click menu: failed to remove ($e).');
     }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    diag.log('window closing (dispose)');
+    diag.flush();
     _updateTimer?.cancel();
     _deferTimer?.cancel();
     _settingsSaveTimer?.cancel();
@@ -2757,41 +2942,7 @@ class _HomePageState extends State<HomePage>
   // Stable filenames, overwritten
   // each run, in the Downloads folder.
 
-  Directory _screenshotDir() {
-    if (Platform.isWindows) {
-      // Resolve the real Downloads known folder: it is often
-      // redirected (OneDrive, another drive), so USERPROFILE\Downloads
-      // can be the wrong place entirely. The shell records the
-      // actual path under User Shell Folders by its folder GUID.
-      try {
-        final r = Process.runSync('reg', [
-          'query',
-          r'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders',
-          '/v',
-          '{374DE290-123F-4565-9164-39C4925E467B}',
-        ]);
-        if (r.exitCode == 0) {
-          final m = RegExp(r'REG_(?:EXPAND_)?SZ\s+(.+)$', multiLine: true)
-              .firstMatch(r.stdout.toString());
-          var path = m?.group(1)?.trim() ?? '';
-          // Expand %VAR% references (REG_EXPAND_SZ values).
-          path = path.replaceAllMapped(RegExp(r'%([^%]+)%'), (mm) {
-            return Platform.environment[mm.group(1)] ?? mm.group(0)!;
-          });
-          if (path.isNotEmpty) return Directory(path);
-        }
-      } catch (_) {
-        // Fall through to the profile default below.
-      }
-    }
-    final home =
-        Platform.environment[Platform.isWindows ? 'USERPROFILE' : 'HOME'];
-    if (home != null && home.isNotEmpty) {
-      return Directory(p.join(home, 'Downloads'));
-    }
-    return Directory(
-        p.join(Directory.systemTemp.path, 'FileNamerAI-screenshots'));
-  }
+  Directory _screenshotDir() => resolveDownloadsDir();
 
   Future<void> _openScreenshotFolder() async {
     final dir = _screenshotDir();
@@ -2906,7 +3057,9 @@ class _HomePageState extends State<HomePage>
         setState(
             () => _shotStatus = 'Saved $saved screenshot(s) to ${dir.path}');
       }
+      diag.log('screenshot capture: $saved file(s) saved to Downloads');
     } catch (e) {
+      diag.log('screenshot capture failed: $e');
       if (mounted) setState(() => _shotStatus = 'Screenshot failed: $e');
     } finally {
       // Put the window back the way it was found.

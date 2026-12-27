@@ -49,6 +49,10 @@ typedef _FnaFreeNative = ffi.Void Function(ffi.Pointer<Utf8>);
 typedef _FnaFreeDart = void Function(ffi.Pointer<Utf8>);
 typedef _FnaVoidNative = ffi.Void Function();
 typedef _FnaVoidDart = void Function();
+typedef _FnaTwoStringVoidNative = ffi.Void Function(
+    ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
+typedef _FnaTwoStringVoidDart = void Function(
+    ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
 typedef _FnaMenuNative = ffi.Int32 Function();
 typedef _FnaMenuDart = int Function();
 
@@ -154,6 +158,26 @@ class RustBridge {
       throw StateError((result['error'] as String?) ?? 'Download failed');
     }
     return result['path'] as String;
+  }
+
+  /// Register Downloads + diagnostics log path with the Rust
+  /// core so a panic writes its crash report there (with the
+  /// log tail). Best effort: the core resolves the Downloads
+  /// Known Folder itself if this never runs.
+  static void setCrashContext(String downloadsDir, String logPath) {
+    try {
+      final lib = _open();
+      final fn = lib.lookupFunction<_FnaTwoStringVoidNative, _FnaTwoStringVoidDart>(
+          'fna_set_crash_context');
+      final d = downloadsDir.toNativeUtf8();
+      final l = logPath.toNativeUtf8();
+      try {
+        fn(d, l);
+      } finally {
+        malloc.free(d);
+        malloc.free(l);
+      }
+    } catch (_) {}
   }
 
   static void ensureMultiselect() {

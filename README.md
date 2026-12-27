@@ -74,6 +74,16 @@ file data.
 
 ## Updates
 
+Patched 2026-12-27: diagnostics and crash reports. The log now
+also records startup/display, lifecycle, settings keys changed,
+update trigger and timing, and Ollama/rename durations, with
+profile paths redacted. Uncaught errors and Rust panics (now
+contained at the FFI boundary instead of aborting the app)
+write a timestamped FileNamerAI-crash-<timestamp>.log — version,
+error, stack/backtrace, recent log tail, never overwritten —
+into your real Downloads folder. Same v1.4.13, rebuilt in
+place; the in-app update check offers it as a patched build.
+
 Patched 2026-12-24: text files stop at what naming uses too —
 .txt/.md/.log and unknown files are read only up to the first
 4,000 characters instead of whole, so a huge log costs a few

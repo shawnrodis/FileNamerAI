@@ -6,11 +6,25 @@
 // roughly the newest half is kept. Settings has an on/off toggle
 // (default on) plus Copy log / Open log buttons.
 //
-// What gets logged: startup (version, OS), update check/install
-// results, rename batch counts and errors (file basenames only),
-// Ollama request success/failure and the model name, and quick
-// rename (right-click, no window) results. Never file contents,
-// never document text or prompts, never keys or credentials.
+// What gets logged: startup (version, OS, display), lifecycle
+// and display changes, settings keys changed (never values that
+// could be personal), update check/install lifecycle, rename
+// batch counts and errors (file basenames only), Ollama request
+// success/failure with model and duration, and quick rename
+// (right-click, no window) results. Never file contents, never
+// document text or prompts, never keys or credentials. Every
+// line is passed through redactSensitive first, so a stray full
+// path in an error message cannot leak a username or profile
+// folder into a log the user pastes somewhere.
+//
+// Crashes: uncaught Dart/Flutter errors and Rust panics write a
+// timestamped <App>-crash-<timestamp>.log into the real
+// Downloads folder (Windows Known Folder, so a redirected
+// D:\Downloads is honoured; ~/Downloads on Mac) with version,
+// error, stack/backtrace when available, and the recent log
+// tail. Crash files are never overwritten and are throttled
+// (see CrashThrottle) so a repeating error cannot fill
+// Downloads.
 //
 // Logging must never break renaming (or anything else): every
 // operation here swallows its own errors, lines are buffered in
@@ -53,6 +67,174 @@ String trimLogToCap(String content, int maxBytes) {
 String formatLogLine(DateTime when, String message) {
   final flat = message.replaceAll(RegExp(r'\s*\n\s*'), ' ').trim();
   return '${when.toIso8601String()} $flat';
+}
+
+
+/// Strip personal identifiers from a log/crash line: profile and
+/// home folder paths, usernames in path position, and UNC host
+/// names. App paths and file basenames stay — they are the
+/// diagnostic value. [env] is injectable for tests.
+String redactSensitive(String text, {Map<String, String>? env}) {
+  var out = text;
+  final e = env ?? Platform.environment;
+  // Longest first so APPDATA wins over USERPROFILE inside it.
+  // Assignments, not a literal: TEMP and TMP often hold the
+  // same path, and APPDATA sits inside USERPROFILE.
+  final replacements = <String, String>{};
+  void add(String varName, String label) {
+    final v = e[varName] ?? '';
+    if (v.isNotEmpty) replacements[v] = label;
+  }
+
+  add('USERPROFILE', '~');
+  add('HOME', '~');
+  add('TEMP', r'%TEMP%');
+  add('TMP', r'%TEMP%');
+  add('APPDATA', r'%APPDATA%');
+  add('LOCALAPPDATA', r'%LOCALAPPDATA%');
+  final keys = replacements.keys.toList()
+    ..sort((a, b) => b.length.compareTo(a.length));
+  for (final k in keys) {
+    out = out.replaceAll(k, replacements[k]!);
+    out = out.replaceAll(k.replaceAll(r'\', '/'), replacements[k]!);
+  }
+  // Generic profile shapes, for paths from another machine/user.
+  out = out.replaceAllMapped(
+      RegExp(r'([A-Za-z]:\\Users\\)[^\\/\s]+', caseSensitive: false),
+      (m) => '${m.group(1)}<user>');
+  out = out.replaceAllMapped(RegExp(r'(/Users/)[^/\s]+'),
+      (m) => '${m.group(1)}<user>');
+  out = out.replaceAllMapped(RegExp(r'(/home/)[^/\s]+'),
+      (m) => '${m.group(1)}<user>');
+  // UNC: \\HOST\share\... — the host name identifies a machine.
+  out = out.replaceAllMapped(RegExp(r'\\\\[^\\/\s]+\\'),
+      (m) => '\\\\<host>\\');
+  return out;
+}
+
+/// The real Downloads folder. Windows: the Known Folder recorded
+/// under User Shell Folders (often redirected, e.g. D:\Downloads
+/// or OneDrive — USERPROFILE\Downloads can be the wrong place).
+/// Mac/Linux: ~/Downloads. Falls back to the temp folder only
+/// when no home is known. Never throws.
+Directory resolveDownloadsDir() {
+  try {
+    if (Platform.isWindows) {
+      try {
+        final r = Process.runSync('reg', [
+          'query',
+          r'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders',
+          '/v',
+          '{374DE290-123F-4565-9164-39C4925E467B}',
+        ]);
+        if (r.exitCode == 0) {
+          final m = RegExp(r'REG_(?:EXPAND_)?SZ\s+(.+)$', multiLine: true)
+              .firstMatch(r.stdout.toString());
+          var path = m?.group(1)?.trim() ?? '';
+          path = path.replaceAllMapped(RegExp(r'%([^%]+)%'), (mm) {
+            return Platform.environment[mm.group(1)] ?? mm.group(0)!;
+          });
+          if (path.isNotEmpty) return Directory(path);
+        }
+      } catch (_) {}
+    }
+    final home =
+        Platform.environment[Platform.isWindows ? 'USERPROFILE' : 'HOME'];
+    if (home != null && home.isNotEmpty) {
+      return Directory(
+          '$home${Platform.pathSeparator}Downloads');
+    }
+  } catch (_) {}
+  return Directory.systemTemp;
+}
+
+/// Throttle for crash files: at most [maxPerSession] per run,
+/// and the same error signature at most once per [dedupeWindow].
+/// A build error can fire every frame; Downloads must not fill.
+class CrashThrottle {
+  CrashThrottle(
+      {this.maxPerSession = 5,
+      this.dedupeWindow = const Duration(seconds: 60)});
+  final int maxPerSession;
+  final Duration dedupeWindow;
+  int _written = 0;
+  final Map<String, DateTime> _seen = {};
+
+  bool allow(String signature, DateTime now) {
+    if (_written >= maxPerSession) return false;
+    final last = _seen[signature];
+    if (last != null && now.difference(last) < dedupeWindow) {
+      return false;
+    }
+    _seen[signature] = now;
+    _written++;
+    return true;
+  }
+}
+
+String _crashStamp(DateTime t) {
+  String two(int v) => v.toString().padLeft(2, '0');
+  return '${t.year}${two(t.month)}${two(t.day)}-'
+      '${two(t.hour)}${two(t.minute)}${two(t.second)}';
+}
+
+/// Write one crash report into [dir] as
+/// <appName>-crash-<timestamp>.log, never overwriting an
+/// existing file (a -2, -3, ... suffix is added instead).
+/// Returns the file, or null when it could not be written.
+/// Content is redacted and the log tail is capped. Never throws.
+File? writeCrashReport({
+  required Directory dir,
+  required String appName,
+  required String version,
+  required String kind,
+  required Object error,
+  StackTrace? stack,
+  String logTail = '',
+  DateTime? now,
+}) {
+  try {
+    final when = now ?? DateTime.now();
+    dir.createSync(recursive: true);
+    final base = '$appName-crash-${_crashStamp(when)}';
+    File? file;
+    for (var i = 1; i <= 99; i++) {
+      final name = i == 1 ? '$base.log' : '$base-$i.log';
+      final candidate =
+          File('${dir.path}${Platform.pathSeparator}$name');
+      try {
+        candidate.createSync(exclusive: true);
+        file = candidate;
+        break;
+      } on FileSystemException {
+        continue; // exists (or unwritable): try the next name
+      }
+    }
+    if (file == null) return null;
+    final tail = logTail.length > 32768
+        ? logTail.substring(logTail.length - 32768)
+        : logTail;
+    final body = StringBuffer()
+      ..writeln('$appName crash report')
+      ..writeln('time: ${when.toIso8601String()}')
+      ..writeln('version: $version')
+      ..writeln('os: ${Platform.operatingSystem} '
+          '${Platform.operatingSystemVersion}')
+      ..writeln('kind: $kind')
+      ..writeln('error: $error')
+      ..writeln()
+      ..writeln('stack:')
+      ..writeln(stack?.toString().trim().isNotEmpty == true
+          ? stack.toString().trim()
+          : '(not available)')
+      ..writeln()
+      ..writeln('recent log tail:')
+      ..writeln(tail.trim().isEmpty ? '(empty)' : tail.trim());
+    file.writeAsStringSync(redactSensitive(body.toString()));
+    return file;
+  } catch (_) {
+    return null;
+  }
 }
 
 class DiagnosticsLog {
@@ -106,7 +288,7 @@ class DiagnosticsLog {
   void log(String message) {
     try {
       if (!enabled || _file == null) return;
-      final line = formatLogLine(DateTime.now(), message);
+      final line = formatLogLine(DateTime.now(), redactSensitive(message));
       _buffer.add(line);
       _bufferedBytes += line.length + 1;
       if (_buffer.length >= _flushLineThreshold ||
@@ -148,6 +330,21 @@ class DiagnosticsLog {
       // A log that cannot be written must never break the app.
       _buffer.clear();
       _bufferedBytes = 0;
+    }
+  }
+
+  /// Newest [maxLines] lines (buffer flushed first), for the
+  /// tail section of a crash report. Never throws.
+  String tail({int maxLines = 200}) {
+    try {
+      final all = readAll();
+      if (all.isEmpty) return '';
+      final lines = all.trimRight().split('\n');
+      return lines.length <= maxLines
+          ? lines.join('\n')
+          : lines.sublist(lines.length - maxLines).join('\n');
+    } catch (_) {
+      return '';
     }
   }
 

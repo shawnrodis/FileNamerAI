@@ -27,6 +27,361 @@ const MENU_KEY: &str = r"HKCU\Software\Classes\*\shell\FileNamerAI";
 const QUICK_MENU_KEY: &str = r"HKCU\Software\Classes\*\shell\FileNamerAIQuick";
 const OLLAMA_SETUP_URL: &str = "https://ollama.com/download/OllamaSetup.exe";
 
+const CRASH_APP_NAME: &str = "FileNamerAI";
+
+/// Diagnostics log path before Dart registers the real one
+/// (app-support folder, resolved by path_provider in Dart).
+fn fallback_log_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        return PathBuf::from(appdata)
+            .join("FileNamerAI")
+            .join("filenamer_diagnostics.log");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join("Library/Application Support")
+            .join("filenamer_diagnostics.log");
+    }
+    std::env::temp_dir().join("filenamer_diagnostics.log")
+}
+
+fn ffi_guard_i32(name: &str, f: impl FnOnce() -> i32) -> i32 {
+    install_panic_hook();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        let _ = name;
+        0
+    })
+}
+
+fn ffi_guard_void(f: impl FnOnce()) {
+    install_panic_hook();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+}
+
+// ---------------------------------------------------------------------------
+// Crash reports + diagnostics containment
+//
+// A Rust panic writes <App>-crash-<timestamp>.log into the real
+// Downloads folder (Windows Known Folder, so a redirected
+// D:\Downloads is honoured; ~/Downloads elsewhere): version,
+// panic message/location, backtrace when available, and the
+// recent diagnostics log tail. Never overwrites, throttled so a
+// repeating panic cannot fill Downloads, and redacted (profile
+// paths, usernames, UNC hosts) because the file is meant to be
+// sent for diagnosis. The Dart side registers the Downloads
+// folder it resolved and the diagnostics log path via
+// set_crash_context; before that (crash on opening) the Rust
+// side resolves Downloads itself and tails the fallback log.
+// ---------------------------------------------------------------------------
+
+static CRASH_CONTEXT: std::sync::Mutex<Option<(PathBuf, PathBuf)>> =
+    std::sync::Mutex::new(None);
+static CRASH_WRITTEN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static CRASH_LAST: std::sync::Mutex<Option<(String, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+static CRASH_IN_HOOK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn set_crash_context(downloads: PathBuf, log_file: PathBuf) {
+    if let Ok(mut slot) = CRASH_CONTEXT.lock() {
+        *slot = Some((downloads, log_file));
+    }
+    install_panic_hook();
+}
+
+#[cfg(windows)]
+fn downloads_dir() -> PathBuf {
+    // SHGetKnownFolderPath(FOLDERID_Downloads) — the real Known
+    // Folder, which may be redirected off the profile drive.
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+    const FOLDERID_DOWNLOADS: Guid = Guid {
+        data1: 0x374de290,
+        data2: 0x123f,
+        data3: 0x4565,
+        data4: [0x91, 0x64, 0x39, 0xc4, 0x92, 0x5e, 0x46, 0x7b],
+    };
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            flags: u32,
+            token: *mut std::ffi::c_void,
+            path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut std::ffi::c_void);
+    }
+    unsafe {
+        let mut raw: *mut u16 = std::ptr::null_mut();
+        let hr = SHGetKnownFolderPath(
+            &FOLDERID_DOWNLOADS,
+            0,
+            std::ptr::null_mut(),
+            &mut raw,
+        );
+        if hr == 0 && !raw.is_null() {
+            let mut len = 0usize;
+            while *raw.add(len) != 0 {
+                len += 1;
+            }
+            let path = String::from_utf16_lossy(
+                std::slice::from_raw_parts(raw, len),
+            );
+            CoTaskMemFree(raw as *mut std::ffi::c_void);
+            if !path.is_empty() {
+                return PathBuf::from(path);
+            }
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.is_empty() {
+            return PathBuf::from(profile).join("Downloads");
+        }
+    }
+    std::env::temp_dir()
+}
+
+#[cfg(not(windows))]
+fn downloads_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join("Downloads");
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// Strip profile paths / usernames / UNC hosts from crash text.
+fn redact_sensitive(text: &str) -> String {
+    let mut out = text.to_string();
+    for (var, label) in [
+        ("APPDATA", "%APPDATA%"),
+        ("LOCALAPPDATA", "%LOCALAPPDATA%"),
+        ("USERPROFILE", "~"),
+        ("HOME", "~"),
+        ("TEMP", "%TEMP%"),
+        ("TMP", "%TEMP%"),
+    ] {
+        if let Ok(v) = std::env::var(var) {
+            if v.len() > 3 {
+                out = out.replace(&v, label);
+                out = out.replace(&v.replace('\\', "/"), label);
+            }
+        }
+    }
+    // Generic shapes: C:\Users\<name>\, /Users/<name>/,
+    // /home/<name>/, \\<host>\.
+    for marker in ["\\Users\\", "/Users/", "/home/"] {
+        let lower = out.to_ascii_lowercase();
+        let needle = marker.to_ascii_lowercase();
+        let mut rebuilt = String::new();
+        let mut rest = out.as_str();
+        let mut rest_lower = lower.as_str();
+        while let Some(pos) = rest_lower.find(&needle) {
+            let after = pos + marker.len();
+            let tail = &rest[after..];
+            let end = tail
+                .find(|c| c == '\\' || c == '/' || c == ' ' || c == '"')
+                .unwrap_or(tail.len());
+            rebuilt.push_str(&rest[..after]);
+            rebuilt.push_str("<user>");
+            rest = &tail[end..];
+            rest_lower = &rest_lower[after + end..];
+        }
+        rebuilt.push_str(rest);
+        out = rebuilt;
+    }
+    // UNC host: \\HOST\share
+    {
+        let mut rebuilt = String::new();
+        let mut rest = out.as_str();
+        while let Some(pos) = rest.find("\\\\") {
+            let after = pos + 2;
+            let tail = &rest[after..];
+            match tail.find('\\') {
+                Some(end) if end > 0 && !tail[..end].contains(' ') => {
+                    rebuilt.push_str(&rest[..pos]);
+                    rebuilt.push_str("\\\\<host>");
+                    rest = &tail[end..];
+                }
+                _ => break,
+            }
+        }
+        rebuilt.push_str(rest);
+        out = rebuilt;
+    }
+    out
+}
+
+fn crash_log_tail(log_file: &PathBuf) -> String {
+    let Ok(text) = std::fs::read_to_string(log_file) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(200);
+    let tail = lines[start..].join("\n");
+    if tail.len() > 32768 {
+        let mut cut = tail.len() - 32768;
+        while !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail[cut..].to_string()
+    } else {
+        tail
+    }
+}
+
+/// Write one crash report; returns its path. Throttled: at most
+/// 5 per process, same signature at most once a minute. Never
+/// overwrites an existing file. Never panics.
+fn write_crash_report(kind: &str, message: &str, backtrace: &str) -> Option<PathBuf> {
+    use std::io::Write;
+    let signature = format!("{kind}:{message}");
+    {
+        let mut last = CRASH_LAST.lock().ok()?;
+        if let Some((sig, when)) = last.as_ref() {
+            if *sig == signature && when.elapsed() < Duration::from_secs(60) {
+                return None;
+            }
+        }
+        if CRASH_WRITTEN.load(std::sync::atomic::Ordering::SeqCst) >= 5 {
+            return None;
+        }
+        *last = Some((signature, std::time::Instant::now()));
+    }
+    CRASH_WRITTEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let (dir, log_file) = match CRASH_CONTEXT.lock() {
+        Ok(slot) => match slot.as_ref() {
+            Some((d, l)) => (d.clone(), l.clone()),
+            None => (downloads_dir(), fallback_log_path()),
+        },
+        Err(_) => (downloads_dir(), fallback_log_path()),
+    };
+    std::fs::create_dir_all(&dir).ok()?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let mut file = None;
+    let mut path = PathBuf::new();
+    for i in 1..=99 {
+        let name = if i == 1 {
+            format!("{CRASH_APP_NAME}-crash-{stamp}.log")
+        } else {
+            format!("{CRASH_APP_NAME}-crash-{stamp}-{i}.log")
+        };
+        path = dir.join(&name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(f) => {
+                file = Some(f);
+                break;
+            }
+            Err(_) => continue,
+        }
+    }
+    let mut file = file?;
+    let tail = crash_log_tail(&log_file);
+    let body = format!(
+        "{CRASH_APP_NAME} crash report\ntime: {}\nversion: {}\nos: {} {}\nkind: {kind}\nerror: {message}\n\nbacktrace:\n{}\n\nrecent log tail:\n{}\n",
+        chrono::Local::now().to_rfc3339(),
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        if backtrace.trim().is_empty() {
+            "(not available)"
+        } else {
+            backtrace.trim()
+        },
+        if tail.trim().is_empty() {
+            "(empty)"
+        } else {
+            tail.trim()
+        },
+    );
+    file.write_all(redact_sensitive(&body).as_bytes()).ok()?;
+    // Log line (basename only) into the diagnostics log itself.
+    if let Some(parent) = log_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut log) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_file)
+    {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let _ = writeln!(
+            log,
+            "{} crash report written to Downloads: {name} ({kind})",
+            chrono::Local::now().format("%Y-%m-%dT%H:%M:%S")
+        );
+    }
+    Some(path)
+}
+
+fn install_panic_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // Re-entry guard: a failure inside the hook must not
+            // recurse or abort the process from the hook itself.
+            if !CRASH_IN_HOOK.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let loc = info
+                    .location()
+                    .map(|l| format!("{}:{}", l.file(), l.line()))
+                    .unwrap_or_default();
+                let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                    s.to_string()
+                } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "panic".to_string()
+                };
+                let bt = std::backtrace::Backtrace::force_capture().to_string();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    write_crash_report(
+                        "rust panic",
+                        &format!("{loc}: {payload}"),
+                        &bt,
+                    );
+                }));
+                CRASH_IN_HOOK.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            previous(info);
+        }));
+    });
+}
+
+/// FFI panic containment: a Rust panic must never unwind across
+/// the C ABI into Dart (that aborts the whole app). Failure
+/// returns honest JSON; the panic hook has already written the
+/// crash report to Downloads.
+fn ffi_guard(name: &str, f: impl FnOnce() -> serde_json::Value) -> *mut c_char {
+    install_panic_hook();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => json_ptr(v),
+        Err(_) => json_ptr(serde_json::json!({
+            "ok": false,
+            "kind": "error",
+            "error": format!("{name} failed internally (contained); a crash report was written to Downloads"),
+            "log": [format!("ERROR: {name} failed internally and was contained; the app stays open. A crash report was written to Downloads.")],
+        })),
+    }
+}
+
 #[cfg(windows)]
 fn no_window(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
@@ -1962,14 +2317,31 @@ pub extern "C" fn fna_free_string(ptr: *mut c_char) {
 
 #[no_mangle]
 pub extern "C" fn fna_version() -> *mut c_char {
-    string_to_ptr("1.4.5-rust".to_string())
+    string_to_ptr(format!("{}-rust", env!("CARGO_PKG_VERSION")))
 }
 
 #[no_mangle]
 pub extern "C" fn fna_propose(path: *const c_char, config_json: *const c_char, attempt: u32) -> *mut c_char {
     let p = cstr_to_string(path);
     let c = cstr_to_string(config_json);
-    json_ptr(propose_file(&p, &c, attempt))
+    ffi_guard("fna_propose", move || propose_file(&p, &c, attempt))
+}
+
+/// Dart registers the resolved Downloads folder and diagnostics
+/// log path so a Rust panic can write its crash report there
+/// with the recent log tail. Also installs the panic hook.
+#[no_mangle]
+pub extern "C" fn fna_set_crash_context(
+    downloads: *const c_char,
+    log_file: *const c_char,
+) {
+    let d = cstr_to_string(downloads);
+    let l = cstr_to_string(log_file);
+    if !d.is_empty() && !l.is_empty() {
+        set_crash_context(PathBuf::from(d), PathBuf::from(l));
+    } else {
+        install_panic_hook();
+    }
 }
 
 #[no_mangle]
@@ -1977,59 +2349,64 @@ pub extern "C" fn fna_extract_text(path: *const c_char, config_json: *const c_ch
     let cfg = parse_config_dart(&cstr_to_string(config_json));
     let path_s = cstr_to_string(path);
     let p = Path::new(&path_s);
-    let v = match extract_for_naming(&cfg, p) {
+    ffi_guard("fna_extract_text", move || match extract_for_naming(&cfg, p) {
         Ok(Extracted::Text(t)) => serde_json::json!({"kind": "text", "text": t}),
         Ok(Extracted::DateTime(dt, src)) => serde_json::json!({"kind": "date", "proposed": format_photo_name(dt, &cfg.photo), "date_source": src}),
         Err(e) => serde_json::json!({"kind": "error", "error": e}),
-    };
-    json_ptr(v)
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn fna_resolve_batch(input_json: *const c_char) -> *mut c_char {
-    json_ptr(resolve_batch_json(&cstr_to_string(input_json)))
+    ffi_guard("fna_resolve_batch", move || resolve_batch_json(&cstr_to_string(input_json)))
 }
 
 #[no_mangle]
 pub extern "C" fn fna_check_models(ollama_url: *const c_char) -> *mut c_char {
-    match check_models_sync(&cstr_to_string(ollama_url)) {
-        Ok(models) => json_ptr(serde_json::json!({"models": models})),
-        Err(e) => json_ptr(serde_json::json!({"error": e})),
-    }
+    let url = cstr_to_string(ollama_url);
+    ffi_guard("fna_check_models", move || match check_models_sync(&url) {
+        Ok(models) => serde_json::json!({"models": models}),
+        Err(e) => serde_json::json!({"error": e}),
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn fna_pull_model(ollama_url: *const c_char, model: *const c_char) -> *mut c_char {
-    match pull_model_sync(&cstr_to_string(ollama_url), &cstr_to_string(model)) {
-        Ok(()) => json_ptr(serde_json::json!({"ok": true})),
-        Err(e) => json_ptr(serde_json::json!({"ok": false, "error": e})),
-    }
+    let url = cstr_to_string(ollama_url);
+    let model = cstr_to_string(model);
+    ffi_guard("fna_pull_model", move || match pull_model_sync(&url, &model) {
+        Ok(()) => serde_json::json!({"ok": true}),
+        Err(e) => serde_json::json!({"ok": false, "error": e}),
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn fna_download_ollama_installer() -> *mut c_char {
-    match download_ollama_installer_sync() {
-        Ok(p) => json_ptr(serde_json::json!({"path": p.to_string_lossy()})),
-        Err(e) => json_ptr(serde_json::json!({"error": e})),
-    }
+    ffi_guard("fna_download_ollama_installer", || {
+        match download_ollama_installer_sync() {
+            Ok(p) => serde_json::json!({"path": p.to_string_lossy()}),
+            Err(e) => serde_json::json!({"error": e}),
+        }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn fna_ensure_multiselect() {
-    ensure_multiselect();
+    ffi_guard_void(ensure_multiselect);
 }
 
 #[no_mangle]
 pub extern "C" fn fna_menu_installed() -> i32 {
-    if menu_installed() { 1 } else { 0 }
+    ffi_guard_i32("fna_menu_installed", || if menu_installed() { 1 } else { 0 })
 }
 
 #[no_mangle]
 pub extern "C" fn fna_install_menu(exe_path: *const c_char) -> *mut c_char {
-    match install_menu_with_exe(&cstr_to_string(exe_path)) {
-        Ok(()) => json_ptr(serde_json::json!({"ok": true})),
-        Err(e) => json_ptr(serde_json::json!({"ok": false, "error": e})),
-    }
+    let exe = cstr_to_string(exe_path);
+    ffi_guard("fna_install_menu", move || match install_menu_with_exe(&exe) {
+        Ok(()) => serde_json::json!({"ok": true}),
+        Err(e) => serde_json::json!({"ok": false, "error": e}),
+    })
 }
 
 /// True when another app is fullscreen in the foreground
@@ -2098,20 +2475,56 @@ fn foreground_fullscreen() -> bool { false }
 
 #[no_mangle]
 pub extern "C" fn fna_foreground_fullscreen() -> i32 {
-    if foreground_fullscreen() { 1 } else { 0 }
+    ffi_guard_i32("fna_foreground_fullscreen", || {
+        if foreground_fullscreen() { 1 } else { 0 }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn fna_uninstall_menu() -> *mut c_char {
-    match uninstall_menu() {
-        Ok(()) => json_ptr(serde_json::json!({"ok": true})),
-        Err(e) => json_ptr(serde_json::json!({"ok": false, "error": e})),
-    }
+    ffi_guard("fna_uninstall_menu", || match uninstall_menu() {
+        Ok(()) => serde_json::json!({"ok": true}),
+        Err(e) => serde_json::json!({"ok": false, "error": e}),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redact_strips_profile_and_unc_host() {
+        let out = redact_sensitive(
+            r"failed C:\Users\bob\Docs\a.pdf on \\NASBOX\share\b.pdf and /Users/bob/x",
+        );
+        assert!(!out.contains("bob"), "{out}");
+        assert!(!out.contains("NASBOX"), "{out}");
+        assert!(out.contains("a.pdf"), "{out}");
+    }
+
+    #[test]
+    fn crash_report_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!(
+            "fna-crash-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("diag.log");
+        std::fs::write(&log, "recent line\n").unwrap();
+        set_crash_context(dir.clone(), log);
+        let a = write_crash_report("test", "boom one", "bt").unwrap();
+        let b = write_crash_report("test", "boom two", "bt").unwrap();
+        assert_ne!(a, b);
+        let body = std::fs::read_to_string(&a).unwrap();
+        assert!(body.contains("recent line"), "{body}");
+        assert!(a
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("FileNamerAI-crash-"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn dash_slug_becomes_title_case_spaces() {

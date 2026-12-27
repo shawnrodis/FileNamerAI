@@ -103,10 +103,96 @@ void main() {
       expect(log.readAll(), isA<String>());
     });
 
+    test('log lines redact profile paths and UNC hosts', () {
+      final log = DiagnosticsLog()..init(file, loggingEnabled: true);
+      log.log(r'failed C:\Users\someone\Docs\a.pdf on \\NASBOX\share\b.pdf');
+      final text = log.readAll();
+      expect(text, isNot(contains('someone')));
+      expect(text, isNot(contains('NASBOX')));
+      expect(text, contains('a.pdf'));
+    });
+
+    test('tail returns only the newest lines', () {
+      final log = DiagnosticsLog()..init(file, loggingEnabled: true);
+      for (var i = 0; i < 10; i++) {
+        log.log('entry $i');
+      }
+      final tail = log.tail(maxLines: 3);
+      expect(tail, contains('entry 9'));
+      expect(tail, isNot(contains('entry 0')));
+    });
+
     test('readAll flushes the buffer first', () {
       final log = DiagnosticsLog()..init(file, loggingEnabled: true);
       log.log('buffered line');
       expect(log.readAll(), contains('buffered line'));
+    });
+  });
+
+  group('redactSensitive', () {
+    test('env profile paths become ~ / %APPDATA%', () {
+      final out = redactSensitive(
+        r'C:\Users\bob\AppData\Roaming\App\x.log and C:\Users\bob\a.txt',
+        env: {
+          'USERPROFILE': r'C:\Users\bob',
+          'APPDATA': r'C:\Users\bob\AppData\Roaming',
+        },
+      );
+      expect(out, isNot(contains('bob')));
+      expect(out, contains(r'%APPDATA%'));
+    });
+    test('mac home paths are redacted', () {
+      expect(redactSensitive('/Users/bob/Downloads/a.txt', env: {}),
+          '/Users/<user>/Downloads/a.txt');
+    });
+  });
+
+  group('writeCrashReport', () {
+    test('timestamped name, never overwrites, redacted, has tail', () {
+      final dir = Directory.systemTemp.createTempSync('crash_test_');
+      addTearDown(() {
+        try {
+          dir.deleteSync(recursive: true);
+        } catch (_) {}
+      });
+      final when = DateTime(2026, 12, 27, 1, 2, 3);
+      final a = writeCrashReport(
+        dir: dir,
+        appName: 'FileNamerAI',
+        version: '1.4.13',
+        kind: 'test',
+        error: r'boom in C:\Users\bob\x',
+        stack: StackTrace.current,
+        logTail: 'last log line',
+        now: when,
+      );
+      final b = writeCrashReport(
+        dir: dir,
+        appName: 'FileNamerAI',
+        version: '1.4.13',
+        kind: 'test',
+        error: 'boom again',
+        now: when,
+      );
+      expect(a, isNotNull);
+      expect(b, isNotNull);
+      expect(a!.path, endsWith('FileNamerAI-crash-20261227-010203.log'));
+      expect(b!.path, endsWith('FileNamerAI-crash-20261227-010203-2.log'));
+      final body = a.readAsStringSync();
+      expect(body, contains('version: 1.4.13'));
+      expect(body, contains('last log line'));
+      expect(body, isNot(contains(r'C:\Users\bob')));
+    });
+  });
+
+  group('CrashThrottle', () {
+    test('dedupes same signature and caps per session', () {
+      final t = CrashThrottle(maxPerSession: 2);
+      final now = DateTime(2026, 12, 27);
+      expect(t.allow('a', now), isTrue);
+      expect(t.allow('a', now.add(const Duration(seconds: 5))), isFalse);
+      expect(t.allow('b', now), isTrue);
+      expect(t.allow('c', now), isFalse);
     });
   });
 }
