@@ -62,21 +62,21 @@ String trimLogToCap(String content, int maxBytes) {
   return kept.reversed.join('\n');
 }
 
-/// One log line: timestamp + message, flattened to a single line
-/// so a stray newline in an error message cannot forge entries.
-String formatLogLine(DateTime when, String message) {
-  final flat = message.replaceAll(RegExp(r'\s*\n\s*'), ' ').trim();
-  return '${when.toIso8601String()} $flat';
-}
+// Compiled once: log lines arrive per renamed file / per tool
+// action, and recompiling these patterns (and rebuilding the
+// environment replacement table) for every line was pure waste.
+// The process environment does not change while the app runs, so
+// its replacement table is cached too; an injected [env] (tests)
+// always builds fresh.
+final RegExp _flatNewlines = RegExp(r'\s*\n\s*');
+final RegExp _winProfile =
+    RegExp(r'([A-Za-z]:\\Users\\)[^\\/\s]+', caseSensitive: false);
+final RegExp _macProfile = RegExp(r'(/Users/)[^/\s]+');
+final RegExp _linuxProfile = RegExp(r'(/home/)[^/\s]+');
+final RegExp _uncHost = RegExp(r'\\\\[^\\/\s]+\\');
+List<(String, String)>? _envReplacementsCache;
 
-
-/// Strip personal identifiers from a log/crash line: profile and
-/// home folder paths, usernames in path position, and UNC host
-/// names. App paths and file basenames stay — they are the
-/// diagnostic value. [env] is injectable for tests.
-String redactSensitive(String text, {Map<String, String>? env}) {
-  var out = text;
-  final e = env ?? Platform.environment;
+List<(String, String)> _replacementsFor(Map<String, String> e) {
   // Longest first so APPDATA wins over USERPROFILE inside it.
   // Assignments, not a literal: TEMP and TMP often hold the
   // same path, and APPDATA sits inside USERPROFILE.
@@ -94,21 +94,41 @@ String redactSensitive(String text, {Map<String, String>? env}) {
   add('LOCALAPPDATA', r'%LOCALAPPDATA%');
   final keys = replacements.keys.toList()
     ..sort((a, b) => b.length.compareTo(a.length));
-  for (final k in keys) {
-    out = out.replaceAll(k, replacements[k]!);
-    out = out.replaceAll(k.replaceAll(r'\', '/'), replacements[k]!);
+  return [
+    for (final k in keys) ...[
+      (k, replacements[k]!),
+      if (k.contains(r'\')) (k.replaceAll(r'\', '/'), replacements[k]!),
+    ],
+  ];
+}
+
+/// One log line: timestamp + message, flattened to a single line
+/// so a stray newline in an error message cannot forge entries.
+String formatLogLine(DateTime when, String message) {
+  final flat = message.replaceAll(_flatNewlines, ' ').trim();
+  return '${when.toIso8601String()} $flat';
+}
+
+
+/// Strip personal identifiers from a log/crash line: profile and
+/// home folder paths, usernames in path position, and UNC host
+/// names. App paths and file basenames stay — they are the
+/// diagnostic value. [env] is injectable for tests.
+String redactSensitive(String text, {Map<String, String>? env}) {
+  var out = text;
+  final pairs = env != null
+      ? _replacementsFor(env)
+      : (_envReplacementsCache ??=
+          _replacementsFor(Platform.environment));
+  for (final (from, to) in pairs) {
+    out = out.replaceAll(from, to);
   }
   // Generic profile shapes, for paths from another machine/user.
-  out = out.replaceAllMapped(
-      RegExp(r'([A-Za-z]:\\Users\\)[^\\/\s]+', caseSensitive: false),
-      (m) => '${m.group(1)}<user>');
-  out = out.replaceAllMapped(RegExp(r'(/Users/)[^/\s]+'),
-      (m) => '${m.group(1)}<user>');
-  out = out.replaceAllMapped(RegExp(r'(/home/)[^/\s]+'),
-      (m) => '${m.group(1)}<user>');
-  // UNC: \\HOST\share\... — the host name identifies a machine.
-  out = out.replaceAllMapped(RegExp(r'\\\\[^\\/\s]+\\'),
-      (m) => '\\\\<host>\\');
+  out = out.replaceAllMapped(_winProfile, (m) => '${m.group(1)}<user>');
+  out = out.replaceAllMapped(_macProfile, (m) => '${m.group(1)}<user>');
+  out = out.replaceAllMapped(_linuxProfile, (m) => '${m.group(1)}<user>');
+  // UNC host names identify a machine.
+  out = out.replaceAllMapped(_uncHost, (m) => '\\\\<host>\\');
   return out;
 }
 

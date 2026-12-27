@@ -81,7 +81,10 @@ profile paths redacted. Uncaught errors and Rust panics (now
 contained at the FFI boundary instead of aborting the app)
 write a timestamped FileNamerAI-crash-<timestamp>.log — version,
 error, stack/backtrace, recent log tail, never overwritten —
-into your real Downloads folder. Same v1.4.13, rebuilt in
+into your real Downloads folder. Document batches also reuse
+one Ollama HTTP connection instead of building a new client
+per file, and log redaction no longer recompiles its patterns
+per line. Same v1.4.13, rebuilt in
 place; the in-app update check offers it as a patched build.
 
 Patched 2026-12-24: text files stop at what naming uses too —

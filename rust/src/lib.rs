@@ -1260,13 +1260,31 @@ const MONTHS_ABBR: [&str; 12] = [
 ];
 
 
-pub fn check_models_sync(url: &str) -> Result<Vec<String>, String> {
+/// One HTTP client for every Ollama call in the process, instead
+/// of building a fresh client (new connection pool, no keep-alive
+/// reuse) for every file in a document batch. Timeouts stay
+/// per-request at each call site, exactly as they were when each
+/// call built its own client. A failed build is not cached, so
+/// the next call retries just like before.
+fn ollama_client(err_prefix: &str) -> Result<reqwest::blocking::Client, String> {
+    static CLIENT: std::sync::Mutex<Option<reqwest::blocking::Client>> =
+        std::sync::Mutex::new(None);
+    let mut slot = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = slot.as_ref() {
+        return Ok(c.clone());
+    }
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
         .build()
-        .map_err(|e| format!("Couldn't start HTTP client: {e}"))?;
+        .map_err(|e| format!("{err_prefix}: {e}"))?;
+    *slot = Some(client.clone());
+    Ok(client)
+}
+
+pub fn check_models_sync(url: &str) -> Result<Vec<String>, String> {
+    let client = ollama_client("Couldn't start HTTP client")?;
     let resp = client
         .get(format!("{}/api/tags", url.trim_end_matches('/')))
+        .timeout(Duration::from_secs(10))
         .send()
         .map_err(|e| format!("Check failed: {e}"))?;
     if !resp.status().is_success() {
@@ -1283,12 +1301,10 @@ pub fn check_models_sync(url: &str) -> Result<Vec<String>, String> {
 }
 
 pub fn pull_model_sync(url: &str, model: &str) -> Result<(), String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(3600))
-        .build()
-        .map_err(|e| format!("Couldn't start HTTP client: {e}"))?;
+    let client = ollama_client("Couldn't start HTTP client")?;
     let resp = client
         .post(format!("{}/api/pull", url.trim_end_matches('/')))
+        .timeout(Duration::from_secs(3600))
         .json(&serde_json::json!({"name": model, "stream": true}))
         .send()
         .map_err(|e| format!("Pull failed: {e}"))?;
@@ -1345,12 +1361,10 @@ pub fn download_ollama_installer_sync() -> Result<PathBuf, String> {
 }
 
 fn ollama_up(url: &str) -> bool {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build();
-    match client {
+    match ollama_client("Couldn't start HTTP client") {
         Ok(c) => c
             .get(format!("{url}/api/tags"))
+            .timeout(Duration::from_secs(5))
             .send()
             .map(|r| r.status().is_success())
             .unwrap_or(false),
@@ -1474,10 +1488,7 @@ fn extract_pdf_images(path: &Path) -> Vec<Vec<u8>> {
 
 /// Ask the vision model to transcribe one image. Returns the raw text.
 fn ocr_image(cfg: &Config, image_bytes: &[u8]) -> Result<String, String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|e| format!("OCR request failed: {e}"))?;
+    let client = ollama_client("OCR request failed")?;
     let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, image_bytes);
     let body = serde_json::json!({
         "model": cfg.vision_model,
@@ -1490,6 +1501,7 @@ fn ocr_image(cfg: &Config, image_bytes: &[u8]) -> Result<String, String> {
     });
     let resp = client
         .post(format!("{}/api/chat", cfg.ollama_url.trim_end_matches('/')))
+        .timeout(Duration::from_secs(120))
         .json(&body)
         .send()
         .map_err(|e| format!("OCR request failed: {e}"))?;
@@ -1577,10 +1589,7 @@ fn ocr_pdf(cfg: &Config, path: &Path) -> Result<String, String> {
 }
 
 fn ask_ollama(cfg: &Config, path: &Path, content: &str, attempt: u32) -> Result<String, String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| format!("Couldn't start HTTP client: {e}"))?;
+    let client = ollama_client("Couldn't start HTTP client")?;
 
     let original = path
         .file_name()
@@ -1599,6 +1608,7 @@ fn ask_ollama(cfg: &Config, path: &Path, content: &str, attempt: u32) -> Result<
 
     let resp = client
         .post(format!("{}/api/chat", cfg.ollama_url.trim_end_matches('/')))
+        .timeout(Duration::from_secs(180))
         .json(&body)
         .send()
         .map_err(|e| format!("Ollama request failed: {e}"))?;
