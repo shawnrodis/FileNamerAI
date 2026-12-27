@@ -1747,7 +1747,16 @@ class _HomePageState extends State<HomePage>
       renameDone = false;
     });
     // Photos/videos are local date work — a few at a time.
-    // Documents go to the local Ollama model one at a time.
+    // Documents pipeline two deep into the local Ollama model
+    // (see documentConcurrency in batch.dart): while one file
+    // is being named, the next is already being read/extracted
+    // and queued, instead of Ollama idling between files. The
+    // two groups also run together, so a mixed drop does not
+    // wait for the photos before starting on the documents.
+    // Every proposal lands on its own FileItem (see
+    // _proposeOne), so finishing out of order cannot put one
+    // file's name on another; collision resolution below
+    // still waits for all of them and runs in list order.
     final dateItems = <FileItem>[];
     final otherItems = <FileItem>[];
     for (final i in toPropose) {
@@ -1758,10 +1767,27 @@ class _HomePageState extends State<HomePage>
         otherItems.add(i);
       }
     }
-    await runBounded(dateItems, 4, (item) => _proposeOne(item));
-    for (final item in otherItems) {
-      await _proposeOne(item);
+    if (otherItems.length > 1) {
+      diag.log('document pipeline: ${otherItems.length} file(s), '
+          '$documentConcurrency at a time');
     }
+    final dateRun = runBounded(dateItems, 4, (item) => _proposeOne(item));
+    final documentRun = runBoundedWithBackoff(
+      otherItems,
+      documentConcurrency,
+      (item) async {
+        await _proposeOne(item);
+        if (!item.proposeError) return TaskOutcome.success;
+        // Only a struggling server pauses the pipeline; a
+        // per-file failure (guard rejection, Ollama not
+        // running, ...) keeps the old no-pause behaviour.
+        return isOverloadError(item.status)
+            ? TaskOutcome.overload
+            : TaskOutcome.failure;
+      },
+    );
+    await dateRun;
+    final documentStats = await documentRun;
     await _resolveBatch();
     setState(() => processing = false);
     // egui batch footer counts: to rename / already named / errors.
@@ -1776,7 +1802,9 @@ class _HomePageState extends State<HomePage>
     final alreadyNamed = items.where((i) => i.alreadyCorrect).length;
     final errors = items.where((i) => i.proposeError).length;
     diag.log('propose batch: ${toPropose.length} proposed '
-        '(${dateItems.length} date, ${otherItems.length} document) '
+        '(${dateItems.length} date, ${otherItems.length} document'
+        '${otherItems.isEmpty ? '' : ' at $documentConcurrency at a time, max ${documentStats.maxInFlight} in flight'}'
+        '${documentStats.backoffs > 0 ? ', ${documentStats.backoffs} overload backoff(s)' : ''}) '
         'in ${batchSw.elapsedMilliseconds} ms; ${items.length} '
         'file(s) in list, $toRename to rename, $alreadyNamed '
         'already named, $errors error(s)');

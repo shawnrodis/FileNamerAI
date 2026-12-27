@@ -74,6 +74,20 @@ file data.
 
 ## Updates
 
+Patched 2026-12-27: document batches pipeline two files at a
+time instead of going to Ollama strictly one at a time — while
+one file is being named, the next is already being read and
+queued, so the model no longer idles between files. Mixed
+drops also name photos/videos and documents at the same time
+instead of one group after the other. If Ollama itself starts
+struggling (overload responses or timeouts), the batch pauses
+before starting more files instead of piling on; a file that
+simply fails keeps the old behaviour. Same names out, same
+date/title checks, same rename safety — each result still
+lands on its own file, and collisions are still resolved
+afterwards in list order. Same v1.4.13, rebuilt in place; the
+in-app update check offers it as a patched build.
+
 Patched 2026-12-27: diagnostics and crash reports. The log now
 also records startup/display, lifecycle, settings keys changed,
 update trigger and timing, and Ollama/rename durations, with
