@@ -407,9 +407,9 @@ void main() {
       expect(changelogExcerpt('x' * 300).length, 218);
     });
     test('mac rollback script restores the backup and relaunches', () {
-      expect(macRollbackHelperScript.contains(r'mv \"$BACKUP\" \"$TARGET\"'),
+      expect(macRollbackHelperScript.contains(r'mv "$BACKUP" "$TARGET"'),
           isTrue);
-      expect(macRollbackHelperScript.contains(r'\\$'), isFalse);
+      expect(macRollbackHelperScript.contains(r'\$'), isFalse);
       // Install helper keeps the backup for the guard.
       expect(macUpdateHelperScript.contains('kept until'), isTrue);
     });
