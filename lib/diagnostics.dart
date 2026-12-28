@@ -237,6 +237,25 @@ File? writeCrashReport({
   }
 }
 
+/// Sanitize spawn arguments for the diagnostics log: URL
+/// query/fragment stripped (a Send-log URL carries the log
+/// itself there), paths/emails/IPs/tokens redacted, each arg
+/// capped. Spawn lines exist to pinpoint a stray console
+/// window's origin, never to leak what was opened. Pure.
+String sanitizeSpawnArgs(List<String> args) {
+  final clean = args.map((arg) {
+    var a = arg;
+    final uri = Uri.tryParse(a);
+    if (uri != null &&
+        (uri.scheme == 'http' || uri.scheme == 'https')) {
+      a = '${uri.scheme}://${uri.host}${uri.path}';
+    }
+    a = redactForIssue(redactSensitive(a));
+    return a.length > 120 ? '${a.substring(0, 117)}...' : a;
+  }).join(' ');
+  return clean.isEmpty ? '(none)' : clean;
+}
+
 /// Cap for Copy log: newest whole lines fitting in ~24,000
 /// characters (header included in the budget).
 const int copyLogMaxChars = 24000;

@@ -32,8 +32,48 @@ fn log(job: &Job, msg: &str) {
         .append(true)
         .open(&job.log)
     {
-        let _ = writeln!(f, "helper: {msg}");
+        let _ = writeln!(
+            f,
+            "{} helper: {msg}",
+            chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f")
+        );
     }
+}
+
+/// Spawn line in the same shape the app logs: app, pid, exe
+/// basename, sanitized args (basenames only — install paths
+/// carry the username), creation flags, parent context.
+/// The log() prefix carries the timestamp.
+fn spawn_log(job: &Job, pid: u32, exe: &str, args: &[String], flags: &str, context: &str) {
+    let base = |p: &str| {
+        Path::new(p)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| p.to_string())
+    };
+    let clean: Vec<String> = args
+        .iter()
+        .map(|a| {
+            if a.contains('\\') || a.contains('/') {
+                base(a)
+            } else {
+                a.clone()
+            }
+        })
+        .collect();
+    log(
+        job,
+        &format!(
+            "spawn app=FileNamerAI pid={pid} exe={} args={} \
+             flags={flags} parent_context={context}",
+            base(exe),
+            if clean.is_empty() {
+                "(none)".into()
+            } else {
+                clean.join(" ")
+            },
+        ),
+    );
 }
 
 /// Wait (up to 60s) for the app process to exit so the
@@ -121,9 +161,13 @@ fn spawn_hidden(program: &str, args: &[String], detached: bool) -> std::io::Resu
 
 fn relaunch(job: &Job) {
     match spawn_hidden(&job.exe, &[], true) {
-        Ok(pid) => log(
+        Ok(pid) => spawn_log(
             job,
-            &format!("relaunched pid={pid} mode=create_no_window|detached"),
+            pid,
+            &job.exe,
+            &[],
+            "CREATE_NO_WINDOW|DETACHED_PROCESS(0x08000008)",
+            "update-helper-relaunch",
         ),
         Err(e) => log(job, &format!("relaunch failed: {e}")),
     }
@@ -153,8 +197,17 @@ fn main() {
     log(
         &job,
         &format!(
-            "start mode={} pid={} flags=create_no_window|detached",
-            job.mode, job.pid
+            "start app=FileNamerAI pid={} exe=fna_update_helper.exe \
+             args={} mode={} parent_pid={} \
+             flags=CREATE_NO_WINDOW|DETACHED_PROCESS(0x08000008) \
+             parent_context=update-helper",
+            std::process::id(),
+            Path::new(&job_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            job.mode,
+            job.pid,
         ),
     );
     wait_pid(job.pid);
@@ -164,6 +217,14 @@ fn main() {
     if job.mode == "rollback" {
         restore_backup(&job, &install_dir, &backup);
         relaunch(&job);
+        log(
+            &job,
+            &format!(
+                "exit app=FileNamerAI pid={} exe=fna_update_helper.exe \
+                 code=0 parent_context=update-helper-rollback",
+                std::process::id()
+            ),
+        );
         let _ = std::fs::remove_file(&job_path);
         return;
     }
@@ -185,17 +246,52 @@ fn main() {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let status = cmd.output();
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let installer_args = vec![
+        "/S".to_string(),
+        format!("/D={}", job.install_dir),
+    ];
+    let started = std::time::Instant::now();
+    let status = match cmd.spawn() {
+        Ok(child) => {
+            spawn_log(
+                &job,
+                child.id(),
+                &installer,
+                &installer_args,
+                "CREATE_NO_WINDOW(0x08000000)",
+                "update-helper-installer",
+            );
+            let pid = child.id();
+            let out = child.wait_with_output();
+            if let Ok(out) = &out {
+                log(
+                    &job,
+                    &format!(
+                        "spawn exit app=FileNamerAI pid={pid} \
+                         exe={} code={:?} ms={} \
+                         parent_context=update-helper-installer",
+                        Path::new(&installer)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        out.status.code(),
+                        started.elapsed().as_millis(),
+                    ),
+                );
+            }
+            out
+        }
+        Err(e) => Err(e),
+    };
     let mut landed = false;
     match &status {
         Ok(out) => {
             log(
                 &job,
-                &format!(
-                    "installer exit={:?} code={:?} mode=create_no_window",
-                    out.status,
-                    out.status.code()
-                ),
+                &format!("installer exit={:?} code={:?}", out.status, out.status.code()),
             );
             let new_mark = std::fs::read_to_string(install_dir.join("version.txt"))
                 .unwrap_or_default();
@@ -229,6 +325,14 @@ fn main() {
         restore_backup(&job, &install_dir, &backup);
     }
     relaunch(&job);
+    log(
+        &job,
+        &format!(
+            "exit app=FileNamerAI pid={} exe=fna_update_helper.exe \
+             code=0 landed={landed} parent_context=update-helper-update",
+            std::process::id()
+        ),
+    );
     let _ = std::fs::remove_file(&job_path);
 }
 

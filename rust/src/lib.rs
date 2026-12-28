@@ -390,6 +390,92 @@ fn no_window(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn no_window(_cmd: &mut Command) {}
 
+/// Sanitize spawn args for the log: URL query stripped,
+/// profile paths/UNC hosts redacted, each arg capped.
+fn sanitize_spawn_args(args: &[String]) -> String {
+    if args.is_empty() {
+        return "(none)".into();
+    }
+    args.iter()
+        .map(|arg| {
+            let mut a = arg.clone();
+            if a.starts_with("http://") || a.starts_with("https://") {
+                if let Some(q) = a.find(['?', '#']) {
+                    a.truncate(q);
+                }
+            }
+            let a = redact_sensitive(&a);
+            if a.chars().count() > 120 {
+                format!("{}...", a.chars().take(117).collect::<String>())
+            } else {
+                a
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Spawn instrumentation: EVERY process the Rust core starts
+/// appends one line to the diagnostics log — timestamp, app,
+/// pid, exe basename, sanitized args, creation flags, parent
+/// context — so a stray console window can be pinned to the
+/// exact spawn that made it. Best effort, never fails a spawn.
+fn spawn_log(pid: u32, exe: &str, args: &[String], flags: &str, context: &str) {
+    let log_file = match CRASH_CONTEXT.lock() {
+        Ok(slot) => match slot.as_ref() {
+            Some((_, l)) => l.clone(),
+            None => fallback_log_path(),
+        },
+        Err(_) => fallback_log_path(),
+    };
+    if let Some(parent) = log_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut log) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_file)
+    {
+        let base = Path::new(exe)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| exe.to_string());
+        let _ = writeln!(
+            log,
+            "{} spawn app=FileNamerAI pid={pid} exe={base} args={} \
+             flags={flags} parent_context={context}",
+            chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f"),
+            sanitize_spawn_args(args),
+        );
+    }
+}
+
+fn spawn_exit_log(pid: u32, exe: &str, code: i32, ms: u128, context: &str) {
+    let log_file = match CRASH_CONTEXT.lock() {
+        Ok(slot) => match slot.as_ref() {
+            Some((_, l)) => l.clone(),
+            None => fallback_log_path(),
+        },
+        Err(_) => fallback_log_path(),
+    };
+    if let Ok(mut log) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_file)
+    {
+        let base = Path::new(exe)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| exe.to_string());
+        let _ = writeln!(
+            log,
+            "{} spawn exit app=FileNamerAI pid={pid} exe={base} \
+             code={code} ms={ms} parent_context={context}",
+            chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f"),
+        );
+    }
+}
+
 /// Spawn a GUI exe (the update helper temp copy) with no
 /// console: CREATE_NO_WINDOW | DETACHED_PROCESS, returning
 /// its pid. No cmd, no batch file — nothing that can show an
@@ -415,6 +501,13 @@ fn spawn_hidden_exe(program: &str, args: &[String]) -> Result<u32, String> {
         let child = cmd
             .spawn()
             .map_err(|e| format!("could not spawn helper: {e}"))?;
+        spawn_log(
+            child.id(),
+            program,
+            args,
+            "CREATE_NO_WINDOW|DETACHED_PROCESS(0x08000008)",
+            "rust-spawn-hidden-exe",
+        );
         Ok(child.id())
     }
     #[cfg(not(windows))]
@@ -432,6 +525,14 @@ fn run_hidden(
     program: &str,
     args: &[String],
 ) -> Result<(u32, i32, String, String), String> {
+    run_hidden_ctx(program, args, "rust-run-hidden")
+}
+
+fn run_hidden_ctx(
+    program: &str,
+    args: &[String],
+    context: &str,
+) -> Result<(u32, i32, String, String), String> {
     if program.trim().is_empty() {
         return Err("empty program".into());
     }
@@ -445,9 +546,28 @@ fn run_hidden(
         .spawn()
         .map_err(|e| format!("could not run {program}: {e}"))?;
     let pid = child.id();
+    spawn_log(
+        pid,
+        program,
+        args,
+        if cfg!(windows) {
+            "CREATE_NO_WINDOW(0x08000000)"
+        } else {
+            "n/a"
+        },
+        context,
+    );
+    let started = std::time::Instant::now();
     let out = child
         .wait_with_output()
         .map_err(|e| format!("could not run {program}: {e}"))?;
+    spawn_exit_log(
+        pid,
+        program,
+        out.status.code().unwrap_or(-1),
+        started.elapsed().as_millis(),
+        context,
+    );
     Ok((
         pid,
         out.status.code().unwrap_or(-1),
@@ -1744,16 +1864,16 @@ fn ask_ollama(cfg: &Config, path: &Path, content: &str, attempt: u32) -> Result<
 // ---------------------------------------------------------------------------
 
 fn run_reg(args: &[&str]) -> Result<String, String> {
-    let mut cmd = Command::new("reg");
-    cmd.args(args);
-    no_window(&mut cmd);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Couldn't run reg: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    // Through the hidden runner: CREATE_NO_WINDOW + spawn log
+    // (pid/exe/args/flags/context), never a console flash.
+    let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let (_, code, stdout, stderr) =
+        run_hidden_ctx("reg", &owned, "explorer-menu-reg")
+            .map_err(|e| format!("Couldn't run reg: {e}"))?;
+    if code == 0 {
+        Ok(stdout)
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        Err(stderr.trim().to_string())
     }
 }
 

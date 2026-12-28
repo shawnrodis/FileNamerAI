@@ -294,6 +294,26 @@ void main() {
     });
   });
 
+  group('sanitizeSpawnArgs', () {
+    test('strips URL query, redacts paths and tokens', () {
+      final out = sanitizeSpawnArgs([
+        'url.dll,FileProtocolHandler',
+        'https://github.com/x/y/issues/new?body=secretlog',
+        r'C:\Users\someone\app\log.txt',
+        'ghp_abc123XYZ',
+      ]);
+      expect(out, contains('https://github.com/x/y/issues/new'));
+      expect(out, isNot(contains('secretlog')));
+      expect(out, isNot(contains('someone')));
+      expect(out, isNot(contains('ghp_abc123XYZ')));
+    });
+    test('empty args and long args', () {
+      expect(sanitizeSpawnArgs([]), '(none)');
+      expect(sanitizeSpawnArgs(['x' * 500]).length,
+          lessThanOrEqualTo(120));
+    });
+  });
+
   group('instrumentation helpers', () {
     test('shortFingerprint trims the digest', () {
       expect(

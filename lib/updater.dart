@@ -202,6 +202,7 @@ const String macUpdateHelperScript = r'''#!/bin/sh
 PID="$1"; TARGET="$2"; STAGED="$3"; BACKUP="$4"; LOG="$5"; DMG="$6"
 EXE_NAME="$7"; PENDING="$8"; MARKER="$9"
 exec >>"$LOG" 2>&1
+echo "helper: start app=FileNamerAI pid=$$ exe=filenamer-update-helper.sh mode=update parent_pid=$PID flags=detached parent_context=mac-update-helper"
 echo "helper: waiting for pid $PID"
 i=0
 while kill -0 "$PID" 2>/dev/null; do
@@ -245,7 +246,9 @@ if ! open "$TARGET"; then
   rollback
   exit 1
 fi
+echo "helper: spawn app=FileNamerAI exe=open args=FileNamerAI.app flags=n/a parent_context=mac-update-helper-relaunch"
 echo "helper: update installed and relaunched"
+echo "helper: exit app=FileNamerAI pid=$$ exe=filenamer-update-helper.sh code=0 parent_context=mac-update-helper"
 # Backup bundle is kept until the new build proves its first
 # launch (crash-on-first-launch guard in the app deletes it).
 rm -f "$DMG"
@@ -316,6 +319,7 @@ const String macRollbackHelperScript = r'''#!/bin/sh
 # argv: pid target backup log
 PID="$1"; TARGET="$2"; BACKUP="$3"; LOG="$4"
 exec >>"$LOG" 2>&1
+echo "rollback: start app=FileNamerAI pid=$$ exe=filenamer-rollback-helper.sh mode=rollback parent_pid=$PID flags=detached parent_context=mac-rollback-helper"
 echo "rollback: waiting for pid $PID"
 i=0
 while kill -0 "$PID" 2>/dev/null; do
@@ -328,7 +332,9 @@ rm -rf "$TARGET"
 mv "$BACKUP" "$TARGET"
 xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null
 open "$TARGET"
+echo "rollback: spawn app=FileNamerAI exe=open args=FileNamerAI.app flags=n/a parent_context=mac-rollback-helper-relaunch"
 echo "rollback: old build restored and relaunched"
+echo "rollback: exit app=FileNamerAI pid=$$ exe=filenamer-rollback-helper.sh code=0 parent_context=mac-rollback-helper"
 exit 0
 ''';
 

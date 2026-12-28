@@ -412,6 +412,64 @@ Directory _downloadsDir() {
   return fromCore.isNotEmpty ? Directory(fromCore) : resolveDownloadsDir();
 }
 
+/// Spawn instrumentation: EVERY process this app starts
+/// logs app, pid, exe basename, sanitized args, creation
+/// flags/mode, and parent context (the diag line carries
+/// the timestamp), so a stray console window can be pinned
+/// to the exact spawn that made it. Helpers log their own
+/// start/exit the same way.
+void _logSpawn({
+  required int pid,
+  required String exe,
+  required List<String> args,
+  required String flags,
+  required String context,
+}) {
+  diag.log('spawn app=FileNamerAI pid=$pid exe=${p.basename(exe)} '
+      'args=${sanitizeSpawnArgs(args)} flags=$flags '
+      'parent_context=$context');
+}
+
+/// Process.run replacement that logs the spawn (pid
+/// included — Process.run hides it) and the exit. On
+/// [timeout] the child is killed and TimeoutException
+/// thrown, matching Process.run(...).timeout(...) callers.
+Future<ProcessResult> _runLogged(
+  String program,
+  List<String> args, {
+  required String context,
+  Duration? timeout,
+}) async {
+  final sw = Stopwatch()..start();
+  final proc = await Process.start(program, args);
+  _logSpawn(
+      pid: proc.pid,
+      exe: program,
+      args: args,
+      flags: Platform.isWindows ? '0' : 'n/a',
+      context: context);
+  final outFuture = proc.stdout.transform(utf8.decoder).join();
+  final errFuture = proc.stderr.transform(utf8.decoder).join();
+  int exitCode;
+  try {
+    exitCode = timeout == null
+        ? await proc.exitCode
+        : await proc.exitCode.timeout(timeout);
+  } on TimeoutException {
+    proc.kill();
+    diag.log('spawn exit app=FileNamerAI pid=${proc.pid} '
+        'exe=${p.basename(program)} code=timeout-killed '
+        'ms=${sw.elapsedMilliseconds} parent_context=$context');
+    rethrow;
+  }
+  final result =
+      ProcessResult(proc.pid, exitCode, await outFuture, await errFuture);
+  diag.log('spawn exit app=FileNamerAI pid=${proc.pid} '
+      'exe=${p.basename(program)} code=$exitCode '
+      'ms=${sw.elapsedMilliseconds} parent_context=$context');
+  return result;
+}
+
 Future<File> _diagnosticsFile() async {
   try {
     final dir = await _supportDir();
@@ -1411,13 +1469,17 @@ class _HomePageState extends State<HomePage>
     // Fold the Windows GUI helper's log into diagnostics, so
     // its pid/mode/proof lines survive the relaunch.
     try {
-      final helperLog = File(p.join(Directory.systemTemp.path,
-          'filenamer-update-helper.log'));
-      if (await helperLog.exists()) {
+      for (final name in [
+        'filenamer-update-helper.log',
+        'filenamer-rollback.log',
+      ]) {
+        final helperLog =
+            File(p.join(Directory.systemTemp.path, name));
+        if (!await helperLog.exists()) continue;
         final lines =
             (await helperLog.readAsString()).trim().split('\n');
-        for (final line in lines.length > 12
-            ? lines.sublist(lines.length - 12)
+        for (final line in lines.length > 20
+            ? lines.sublist(lines.length - 20)
             : lines) {
           if (line.trim().isNotEmpty) diag.log('update $line');
         }
@@ -1566,7 +1628,15 @@ class _HomePageState extends State<HomePage>
     job['log'] = p.join(
         Directory.systemTemp.path, 'filenamer-update-helper.log');
     await jobFile.writeAsString(jsonEncode(job));
-    return RustBridge.spawnHiddenExe(helperCopy.path, [jobFile.path]);
+    final helperPid =
+        RustBridge.spawnHiddenExe(helperCopy.path, [jobFile.path]);
+    _logSpawn(
+        pid: helperPid,
+        exe: helperCopy.path,
+        args: [jobFile.path],
+        flags: 'CREATE_NO_WINDOW|DETACHED_PROCESS(0x08000008)',
+        context: 'update-helper-${job['mode']}');
+    return helperPid;
   }
 
   /// Spawn the rollback helper for a crashed first launch and
@@ -1583,21 +1653,24 @@ class _HomePageState extends State<HomePage>
             'filenamer-rollback-helper.sh'));
         await helper.writeAsString(macRollbackHelperScript);
         try {
-          await Process.run('chmod', ['755', helper.path]);
+          await _runLogged('chmod', ['755', helper.path],
+              context: 'update-rollback-helper-chmod');
         } catch (_) {}
-        final proc = await Process.start(
-          '/bin/sh',
-          [
-            helper.path,
-            '$pid',
-            bundle,
-            pending.backupPath,
-            p.join(Directory.systemTemp.path, 'filenamer-rollback.log'),
-          ],
-          mode: ProcessStartMode.detached,
-        );
-        diag.log('update rollback: helper spawned pid=${proc.pid} '
-            'mode=detached exe=/bin/sh');
+        final shArgs = [
+          helper.path,
+          '$pid',
+          bundle,
+          pending.backupPath,
+          p.join(Directory.systemTemp.path, 'filenamer-rollback.log'),
+        ];
+        final proc = await Process.start('/bin/sh', shArgs,
+            mode: ProcessStartMode.detached);
+        _logSpawn(
+            pid: proc.pid,
+            exe: '/bin/sh',
+            args: shArgs,
+            flags: 'detached',
+            context: 'update-rollback-helper');
         diag.flush();
         exit(0);
       } else {
@@ -1672,20 +1745,29 @@ class _HomePageState extends State<HomePage>
   /// would split its command anyway. Logs pid + mode.
   Future<void> _openUrl(String url) async {
     try {
-      final Process proc;
-      final String mode;
+      final String exe;
+      final List<String> args;
+      final String flags;
       if (Platform.isWindows) {
-        proc = await Process.start(
-            'rundll32', ['url.dll,FileProtocolHandler', url]);
-        mode = 'gui_rundll32';
+        exe = 'rundll32';
+        args = ['url.dll,FileProtocolHandler', url];
+        flags = '0(gui_rundll32)';
       } else if (Platform.isMacOS) {
-        proc = await Process.start('open', [url]);
-        mode = 'open';
+        exe = 'open';
+        args = [url];
+        flags = 'n/a(open)';
       } else {
-        proc = await Process.start('xdg-open', [url]);
-        mode = 'xdg-open';
+        exe = 'xdg-open';
+        args = [url];
+        flags = 'n/a(xdg-open)';
       }
-      diag.log('open url: pid=${proc.pid} mode=$mode');
+      final proc = await Process.start(exe, args);
+      _logSpawn(
+          pid: proc.pid,
+          exe: exe,
+          args: args,
+          flags: flags,
+          context: 'open-url');
     } catch (e) {
       diag.log('open url failed: $e [${errorCodeOf(e)}]');
     }
@@ -1708,8 +1790,12 @@ class _HomePageState extends State<HomePage>
       diag.flush();
       final proc =
           await Process.start(path, [], mode: ProcessStartMode.detached);
-      diag.log('ollama installer spawned pid=${proc.pid} '
-          'mode=gui_detached');
+      _logSpawn(
+          pid: proc.pid,
+          exe: path,
+          args: const [],
+          flags: 'DETACHED_PROCESS(0x8,gui)',
+          context: 'ollama-installer');
       setState(() => ollamaSetupLog =
           'Ollama installer launched — complete its steps, then come back and Check again.');
     } catch (e) {
@@ -2396,8 +2482,9 @@ class _HomePageState extends State<HomePage>
             'if (item 3 of wb) >= (item 3 of db) and '
             '(item 4 of wb) >= (item 4 of db) then return "true"\n'
             'return "false"';
-        final r = await Process.run('osascript', ['-e', script])
-            .timeout(const Duration(seconds: 10));
+        final r = await _runLogged('osascript', ['-e', script],
+            context: 'fullscreen-probe',
+            timeout: const Duration(seconds: 10));
         return r.stdout.toString().trim() == 'true';
       }
     } catch (_) {}
@@ -2747,8 +2834,12 @@ class _HomePageState extends State<HomePage>
     try {
       final proc = await Process.start(installer.path, [],
           mode: ProcessStartMode.detached);
-      diag.log('update install: manual installer spawned '
-          'pid=${proc.pid} mode=gui_detached');
+      _logSpawn(
+          pid: proc.pid,
+          exe: installer.path,
+          args: const [],
+          flags: 'DETACHED_PROCESS(0x8,gui)',
+          context: 'update-manual-installer');
       diag.flush();
       exit(0);
     } catch (_) {
@@ -2758,7 +2849,8 @@ class _HomePageState extends State<HomePage>
   }
 
   Future<void> _runChecked(String program, List<String> args) async {
-    final result = await Process.run(program, args);
+    final result =
+        await _runLogged(program, args, context: 'mac-update-staging');
     if (result.exitCode != 0) {
       final err = (result.stderr as String).trim();
       throw StateError(
@@ -2768,8 +2860,9 @@ class _HomePageState extends State<HomePage>
 
   Future<String> _plistValue(File plist, String key) async {
     try {
-      final result = await Process.run(
-          '/usr/libexec/PlistBuddy', ['-c', 'Print :$key', plist.path]);
+      final result = await _runLogged(
+          '/usr/libexec/PlistBuddy', ['-c', 'Print :$key', plist.path],
+          context: 'mac-update-plist');
       if (result.exitCode != 0) return '';
       return (result.stdout as String).trim();
     } catch (_) {
@@ -2848,21 +2941,24 @@ class _HomePageState extends State<HomePage>
         await _runChecked('ditto', [src.path, stagedApp.path]);
       } finally {
         try {
-          await Process.run('hdiutil', ['detach', mount.path]);
+          await _runLogged('hdiutil', ['detach', mount.path],
+              context: 'mac-update-detach');
         } catch (_) {}
       }
       // Downloaded in-app, so normally no quarantine flag; strip
       // defensively (the helper strips again after the swap).
       try {
-        await Process.run(
-            'xattr', ['-dr', 'com.apple.quarantine', stagedApp.path]);
+        await _runLogged(
+            'xattr', ['-dr', 'com.apple.quarantine', stagedApp.path],
+            context: 'mac-update-quarantine-strip');
       } catch (_) {}
       final backup =
           p.join(p.dirname(bundle), '.FileNamerAI.app.update-backup');
       final helper = File(p.join(staging.path, 'filenamer-update-helper.sh'));
       await helper.writeAsString(macUpdateHelperScript);
       try {
-        await Process.run('chmod', ['755', helper.path]);
+        await _runLogged('chmod', ['755', helper.path],
+            context: 'mac-update-helper-chmod');
       } catch (_) {}
       final pending = await _pendingMarkerFile();
       final marker = await _installedMarkerFile();
@@ -2877,24 +2973,27 @@ class _HomePageState extends State<HomePage>
           '${shortFingerprint(updateFingerprint)}');
       _logSessionEnd('update-install');
       diag.flush();
-      final helperProc = await Process.start(
-        '/bin/sh',
-        [
-          helper.path,
-          '$pid',
-          bundle,
-          stagedApp.path,
-          backup,
-          p.join(staging.path, 'update.log'),
-          dmg.path,
-          exeName,
-          pending.path,
-          marker.path,
-        ],
-        mode: ProcessStartMode.detached,
-      );
-      diag.log('update install: helper spawned pid=${helperProc.pid} '
-          'mode=detached exe=/bin/sh');
+      final shArgs = [
+        helper.path,
+        '$pid',
+        bundle,
+        stagedApp.path,
+        backup,
+        p.join(Directory.systemTemp.path,
+            'filenamer-update-helper.log'),
+        dmg.path,
+        exeName,
+        pending.path,
+        marker.path,
+      ];
+      final helperProc = await Process.start('/bin/sh', shArgs,
+          mode: ProcessStartMode.detached);
+      _logSpawn(
+          pid: helperProc.pid,
+          exe: '/bin/sh',
+          args: shArgs,
+          flags: 'detached',
+          context: 'mac-update-helper');
       diag.flush();
       exit(0);
     } catch (e) {
@@ -2922,14 +3021,23 @@ class _HomePageState extends State<HomePage>
       if (Platform.isMacOS) {
         final cmd = macOpenCommand(path);
         final proc = await Process.start(cmd[0], cmd.sublist(1));
-        diag.log('manual update: opened dmg pid=${proc.pid} mode=open');
+        _logSpawn(
+            pid: proc.pid,
+            exe: cmd[0],
+            args: cmd.sublist(1),
+            flags: 'n/a(open)',
+            context: 'manual-update-dmg');
         setState(() => updateStatus =
             'Disk image opened — drag FileNamerAI into Applications to update, then relaunch it.');
       } else {
         final proc =
             await Process.start(path, [], mode: ProcessStartMode.detached);
-        diag.log('manual update: installer spawned pid=${proc.pid} '
-            'mode=gui_detached');
+        _logSpawn(
+            pid: proc.pid,
+            exe: path,
+            args: const [],
+            flags: 'DETACHED_PROCESS(0x8,gui)',
+            context: 'manual-update-installer');
         diag.flush();
         exit(0);
       }
@@ -3012,21 +3120,31 @@ class _HomePageState extends State<HomePage>
         await file.parent.create(recursive: true);
         await file.writeAsString('');
       }
-      final Process proc;
-      final String mode;
+      final String exe;
+      final List<String> args;
+      final String flags;
       if (Platform.isWindows) {
         // explorer.exe is a GUI program; cmd /c start flashed
         // a console. /select shows the log in its folder.
-        proc = await Process.start('explorer.exe', ['/select,${diag.path}']);
-        mode = 'gui_explorer';
+        exe = 'explorer.exe';
+        args = ['/select,${diag.path}'];
+        flags = '0(gui_explorer)';
       } else if (Platform.isMacOS) {
-        proc = await Process.start('open', [diag.path]);
-        mode = 'open';
+        exe = 'open';
+        args = [diag.path];
+        flags = 'n/a(open)';
       } else {
-        proc = await Process.start('xdg-open', [diag.path]);
-        mode = 'xdg-open';
+        exe = 'xdg-open';
+        args = [diag.path];
+        flags = 'n/a(xdg-open)';
       }
-      diag.log('open log: pid=${proc.pid} mode=$mode');
+      final proc = await Process.start(exe, args);
+      _logSpawn(
+          pid: proc.pid,
+          exe: exe,
+          args: args,
+          flags: flags,
+          context: 'diagnostics-open-log');
       setState(() => _diagStatus = 'Opened ${diag.path}');
     } catch (e) {
       setState(() => _diagStatus = 'Could not open log: $e');
@@ -3133,10 +3251,14 @@ class _HomePageState extends State<HomePage>
     final dir = _screenshotDir();
     try {
       await dir.create(recursive: true);
-      final proc = await Process.start(
-          Platform.isWindows ? 'explorer.exe' : 'open', [dir.path]);
-      diag.log('open screenshot folder: pid=${proc.pid} '
-          'mode=${Platform.isWindows ? 'gui_explorer' : 'open'}');
+      final exe = Platform.isWindows ? 'explorer.exe' : 'open';
+      final proc = await Process.start(exe, [dir.path]);
+      _logSpawn(
+          pid: proc.pid,
+          exe: exe,
+          args: [dir.path],
+          flags: Platform.isWindows ? '0(gui_explorer)' : 'n/a(open)',
+          context: 'screenshot-open-folder');
     } catch (e) {
       if (mounted) {
         setState(() => _shotStatus = 'Could not open folder: $e');
