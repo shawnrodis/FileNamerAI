@@ -2417,6 +2417,52 @@ class _HomePageState extends State<HomePage>
   DateTime? _lastCheckAttemptAt;
   Timer? _heartbeatTimer;
 
+  // Button lock: set synchronously on press / update start,
+  // before any await, so a double-click in the same frame
+  // cannot retrigger. Cleared only at a terminal state,
+  // with the reason logged.
+  bool _updatePressed = false;
+  bool get _updaterLocked => updateActionLocked(
+        pressed: _updatePressed,
+        checking: updateChecking,
+        downloading: updateDownloading,
+        installing: updateStage != null,
+      );
+  void _lockUpdater(String reason) {
+    if (_updatePressed) return;
+    _updatePressed = true;
+    diag.log('updater buttons locked: $reason');
+    diag.flush();
+    if (mounted) setState(() {});
+  }
+
+  void _unlockUpdater(String reason) {
+    if (!_updatePressed) return;
+    _updatePressed = false;
+    diag.log('updater buttons unlocked: $reason');
+    diag.flush();
+    if (mounted) setState(() {});
+  }
+
+  Widget _updaterButtonChild(String label) {
+    if (!_updaterLocked) return Text(label);
+    return Row(mainAxisSize: MainAxisSize.min, children: [
+      const SizedBox(
+        width: 14,
+        height: 14,
+        child: CircularProgressIndicator(strokeWidth: 2),
+      ),
+      const SizedBox(width: 8),
+      Text(updateLockedLabel(
+        checking: updateChecking,
+        downloading: updateDownloading,
+        installing: updateStage != null,
+        progress: updateProgress,
+      )),
+    ]);
+  }
+
+
   /// Idle heartbeat every 10 min: proves the hidden app is
   /// alive and carries update-catalog freshness, so a log
   /// gap means sleep/hang, not quiet success.
@@ -2450,6 +2496,7 @@ class _HomePageState extends State<HomePage>
     }
     final checkSw = Stopwatch()..start();
     final checkTrigger = manual ? 'manual' : trigger;
+    if (manual) _lockUpdater('check pressed');
     _lastCheckAttemptAt = DateTime.now();
     diag.log('update check started: trigger=$checkTrigger '
         'fresh=${manual || fresh} '
@@ -2486,6 +2533,7 @@ class _HomePageState extends State<HomePage>
           setState(() => updateStatus = 'Up to date (v$appVersion).');
         }
         _scheduleNextCheck();
+        _unlockUpdater('up to date (ETag unchanged)');
         return;
       }
       final tag = latest.tag;
@@ -2604,11 +2652,15 @@ class _HomePageState extends State<HomePage>
           'Could not check for updates ($msg). Retrying in ~${retry.inMinutes} min.');
       _scheduleNextCheck(retry);
       _rateLimitWait = null;
+      _unlockUpdater('check failed');
       return;
     } finally {
       if (mounted) setState(() => updateChecking = false);
     }
     _scheduleNextCheck();
+    if (!updateDownloading && updateStage == null) {
+      _unlockUpdater('check finished');
+    }
   }
 
   /// Best-effort fullscreen probe: an automatic restart must
@@ -2679,7 +2731,11 @@ class _HomePageState extends State<HomePage>
   // Manual: bypasses the fullscreen restart gate.
   Future<void> _reinstallPatch() async {
     diag.log('reinstall/patch requested (manual)');
-    if (updateChecking || updateDownloading) return;
+    if (_updaterLocked) {
+      diag.log('reinstall skipped: updater locked (deduped)');
+      return;
+    }
+    _lockUpdater('reinstall pressed');
     setState(() {
       updateChecking = true;
       updateStatus = 'Preparing reinstall…';
@@ -2694,6 +2750,7 @@ class _HomePageState extends State<HomePage>
         diag.flush();
         setState(() => updateStatus =
             'Latest release is v$tag, older than your v$appVersion — reinstall skipped so it cannot downgrade you.');
+        _unlockUpdater('reinstall skipped, latest is older');
       } else {
         _recordLatestAsset(tag, latest.asset, latest.expected, latest.notes);
         updateIsPatch = updateVersionSame(tag, appVersion);
@@ -2709,12 +2766,21 @@ class _HomePageState extends State<HomePage>
       diag.log('reinstall prepare failed: $msg');
       diag.flush();
       setState(() => updateStatus = 'Could not prepare reinstall ($msg).');
+      _unlockUpdater('reinstall prepare failed');
     }
     setState(() => updateChecking = false);
   }
 
   Future<void> _downloadAndInstallUpdate({bool auto = true}) async {
-    if (updateAssetUrl.isEmpty || updateAssetName.isEmpty) return;
+    if (updateAssetUrl.isEmpty || updateAssetName.isEmpty) {
+      _unlockUpdater('no update asset recorded');
+      return;
+    }
+    if (updateDownloading) {
+      diag.log('update download skipped: already downloading (deduped)');
+      return;
+    }
+    _lockUpdater(auto ? 'automatic update' : 'update now pressed');
     if (_updateBusy) {
       if (!auto) _manualPending = true;
       _deferInstall(
@@ -2773,6 +2839,7 @@ class _HomePageState extends State<HomePage>
           diag.flush();
           _deferInstall(reason, wait);
           _scheduleNextCheck();
+          _unlockUpdater('restart deferred: $reason');
           return;
         }
       }
@@ -2794,6 +2861,7 @@ class _HomePageState extends State<HomePage>
       final msg = e is StateError ? e.message : '$e';
       diag.log('update download/install failed after ${downloadSw.elapsedMilliseconds} ms: $msg');
       diag.flush();
+      _unlockUpdater('download/install failed');
       if (!verified) {
         // Bad download: never reuse it, install nothing, keep
         // running. Backoff retry via the periodic check.
@@ -2979,6 +3047,7 @@ class _HomePageState extends State<HomePage>
     });
     diag.log('update install: falling back to manual installer');
     diag.flush();
+    _unlockUpdater('manual installer fallback');
     try {
       final proc = await Process.start(installer.path, [],
           mode: ProcessStartMode.detached);
@@ -3148,6 +3217,7 @@ class _HomePageState extends State<HomePage>
       final msg = e is StateError ? e.message : '$e';
       diag.log('update install failed (macOS staging): $msg');
       diag.flush();
+      _unlockUpdater('macOS staging failed, manual fallback');
       // Manual fallback: keep the downloaded .dmg, drop the
       // pending record so the update is offered again if the
       // manual install does not happen, and keep running.
@@ -3952,19 +4022,17 @@ class _HomePageState extends State<HomePage>
       Row(children: [
         Expanded(
           child: ElevatedButton(
-            onPressed: (updateChecking || updateDownloading)
+            onPressed: _updaterLocked
                 ? null
                 : () => _checkUpdates(manual: true),
-            child: const Text('Check for updates'),
+            child: _updaterButtonChild('Check for updates'),
           ),
         ),
         const SizedBox(width: 8),
         Expanded(
           child: ElevatedButton(
-            onPressed: (updateChecking || updateDownloading)
-                ? null
-                : _reinstallPatch,
-            child: const Text('Reinstall / patch'),
+            onPressed: _updaterLocked ? null : _reinstallPatch,
+            child: _updaterButtonChild('Reinstall / patch'),
           ),
         ),
       ]),
