@@ -1544,8 +1544,10 @@ class _HomePageState extends State<HomePage>
           exePath: exePath,
           backupDir: pending.backupPath,
         ));
-        await Process.start('cmd', ['/C', bat.path],
-            mode: ProcessStartMode.detached);
+        final helperPid = RustBridge.spawnHiddenBat(bat.path);
+        diag.log('update rollback: helper spawned pid=$helperPid '
+            'mode=create_no_window bat=${p.basename(bat.path)}');
+        diag.flush();
         exit(0);
       }
     } catch (e) {
@@ -2637,8 +2639,10 @@ class _HomePageState extends State<HomePage>
             '${shortFingerprint(updateFingerprint)}');
         _logSessionEnd('update-install');
         diag.flush();
-        await Process.start('cmd', ['/C', bat.path],
-            mode: ProcessStartMode.detached);
+        final helperPid = RustBridge.spawnHiddenBat(bat.path);
+        diag.log('update install: helper spawned pid=$helperPid '
+            'mode=create_no_window bat=${p.basename(bat.path)}');
+        diag.flush();
         exit(0);
       } catch (_) {
         // Fall through to the manual installer below.
