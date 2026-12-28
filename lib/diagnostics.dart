@@ -231,6 +231,9 @@ File? writeCrashReport({
       ..writeln('recent log tail:')
       ..writeln(tail.trim().isEmpty ? '(empty)' : tail.trim());
     file.writeAsStringSync(redactSensitive(body.toString()));
+    // Cross-launch cap: newest ~10 crash logs in Downloads,
+    // including ones earlier runs / the Rust core wrote.
+    pruneCrashLogs(dir, '$appName-crash-');
     return file;
   } catch (_) {
     return null;
@@ -308,6 +311,13 @@ class DiagnosticsLog {
   File? _file;
   final List<String> _buffer = [];
   int _bufferedBytes = 0;
+  // Repeat throttle: the identical line again within 60s is
+  // suppressed and counted; the next different line (or a
+  // flush) first emits one summary, so a repeating error or
+  // heartbeat cannot flood the log or rotate real history out.
+  String? _lastMessage;
+  DateTime? _lastMessageAt;
+  int _suppressedRepeats = 0;
 
   // Flush once the buffer is worth a disk write; callers also
   // flush explicitly at batch ends and before quitting for an
@@ -327,6 +337,10 @@ class DiagnosticsLog {
       if (!enabled) {
         _buffer.clear();
         _bufferedBytes = 0;
+      } else {
+        // Lines logged before init (early startup errors)
+        // were buffered; land them now.
+        flush();
       }
     } catch (_) {}
   }
@@ -349,16 +363,46 @@ class DiagnosticsLog {
     } catch (_) {}
   }
 
+  void _bufferLine(String line) {
+    if (_file == null) {
+      if (_buffer.length < 64) _buffer.add(line);
+      return;
+    }
+    _buffer.add(line);
+    _bufferedBytes += line.length + 1;
+  }
+
+  void _emitSuppressedSummary(DateTime at) {
+    if (_suppressedRepeats == 0) return;
+    final n = _suppressedRepeats;
+    _suppressedRepeats = 0;
+    _bufferLine(formatLogLine(at,
+        '(previous line repeated $n more time(s) within 60s, suppressed)'));
+  }
+
   /// Buffer one line. Never throws, never touches disk unless the
-  /// buffer crosses the batch threshold.
-  void log(String message) {
+  /// buffer crosses the batch threshold. Identical repeats
+  /// inside 60s are throttled (see fields above). [now] is
+  /// injectable for tests.
+  void log(String message, {DateTime? now}) {
     try {
-      if (!enabled || _file == null) return;
-      final line = formatLogLine(DateTime.now(), redactSensitive(message));
-      _buffer.add(line);
-      _bufferedBytes += line.length + 1;
-      if (_buffer.length >= _flushLineThreshold ||
-          _bufferedBytes >= _flushByteThreshold) {
+      if (!enabled) return;
+      final at = now ?? DateTime.now();
+      final clean = redactSensitive(message);
+      if (clean == _lastMessage &&
+          _lastMessageAt != null &&
+          at.difference(_lastMessageAt!) <
+              const Duration(seconds: 60)) {
+        _suppressedRepeats++;
+        return;
+      }
+      _emitSuppressedSummary(at);
+      _lastMessage = clean;
+      _lastMessageAt = at;
+      _bufferLine(formatLogLine(at, clean));
+      if (_file != null &&
+          (_buffer.length >= _flushLineThreshold ||
+              _bufferedBytes >= _flushByteThreshold)) {
         flush();
       }
     } catch (_) {}
@@ -370,6 +414,7 @@ class DiagnosticsLog {
   /// an async write might never land. Never throws.
   void flush() {
     try {
+      _emitSuppressedSummary(DateTime.now());
       final file = _file;
       if (file == null || _buffer.isEmpty) return;
       final chunk = '${_buffer.join('\n')}\n';
@@ -429,6 +474,57 @@ class DiagnosticsLog {
     } catch (_) {
       return '';
     }
+  }
+}
+
+
+/// Architecture from [Platform.version] (for example
+/// "... on windows_x64"): x64, arm64, ia32, or unknown. Pure.
+String archFromDartVersion(String version) {
+  final m = RegExp(r'on\s+[a-z]+_([a-z0-9]+)').firstMatch(version);
+  return m == null ? 'unknown' : m.group(1)!;
+}
+
+/// Short age for log lines: 45s, 12m, 3.5h, or unknown when
+/// there is no timestamp yet (never a fake zero). Pure.
+String ageLabel(DateTime? then, DateTime now) {
+  if (then == null) return 'unknown';
+  final s = now.difference(then).inSeconds;
+  if (s < 0) return '0s';
+  if (s < 120) return '${s}s';
+  if (s < 7200) return '${s ~/ 60}m';
+  return '${(s / 3600).toStringAsFixed(1)}h';
+}
+
+/// Keep only the newest [keep] crash logs (by modified time)
+/// in [dir] whose names start with [prefix]; older ones are
+/// deleted. Cross-launch pruning: crash files from earlier
+/// runs (Dart or Rust core, same prefix) count too, so
+/// Downloads cannot accumulate them forever. Returns how
+/// many were removed. Never throws.
+int pruneCrashLogs(Directory dir, String prefix, {int keep = 10}) {
+  try {
+    if (!dir.existsSync()) return 0;
+    final files = dir
+        .listSync()
+        .whereType<File>()
+        .where((f) {
+          final name = f.path.split(Platform.pathSeparator).last;
+          return name.startsWith(prefix) && name.endsWith('.log');
+        })
+        .toList();
+    files.sort((a, b) =>
+        b.statSync().modified.compareTo(a.statSync().modified));
+    var removed = 0;
+    for (final f in files.skip(keep)) {
+      try {
+        f.deleteSync();
+        removed++;
+      } catch (_) {}
+    }
+    return removed;
+  } catch (_) {
+    return 0;
   }
 }
 

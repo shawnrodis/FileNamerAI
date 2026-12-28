@@ -489,6 +489,12 @@ Future<void> _initDiagnostics(Settings s) async {
     // tail. Best effort: the core resolves Downloads itself
     // (Known Folder) if this never runs.
     RustBridge.setCrashContext(_downloadsDir().path, diag.path);
+    final pruned = pruneCrashLogs(_downloadsDir(), 'FileNamerAI-crash-');
+    if (pruned > 0) {
+      diag.log('crash logs pruned at startup: $pruned old file(s) '
+          'removed, newest 10 kept');
+      diag.flush();
+    }
   } catch (_) {}
 }
 
@@ -574,6 +580,12 @@ class UpdateState {
   String failedFingerprint;
   int failedCount;
   int failedAtMs;
+  // Last successful update check / last fresh catalog fetch
+  // (epoch ms, 0 = never / unknown) and the tag it saw, so a
+  // stale catalog is visible in the log instead of silent.
+  int lastSuccessfulCheckMs;
+  int lastCatalogFetchMs;
+  String lastCatalogTag;
   String changelogVersion;
   String changelogNotes;
   String changelogFingerprint;
@@ -585,6 +597,9 @@ class UpdateState {
     this.failedFingerprint = '',
     this.failedCount = 0,
     this.failedAtMs = 0,
+    this.lastSuccessfulCheckMs = 0,
+    this.lastCatalogFetchMs = 0,
+    this.lastCatalogTag = '',
     this.changelogVersion = '',
     this.changelogNotes = '',
     this.changelogFingerprint = '',
@@ -676,6 +691,10 @@ Future<UpdateState> loadUpdateState() async {
       state.failedFingerprint = (j['failedFingerprint'] as String?) ?? '';
       state.failedCount = (j['failedCount'] as int?) ?? 0;
       state.failedAtMs = (j['failedAtMs'] as int?) ?? 0;
+      state.lastSuccessfulCheckMs =
+          (j['lastSuccessfulCheckMs'] as int?) ?? 0;
+      state.lastCatalogFetchMs = (j['lastCatalogFetchMs'] as int?) ?? 0;
+      state.lastCatalogTag = (j['lastCatalogTag'] as String?) ?? '';
       state.changelogVersion = (j['changelogVersion'] as String?) ?? '';
       state.changelogNotes = (j['changelogNotes'] as String?) ?? '';
       state.changelogFingerprint =
@@ -699,6 +718,9 @@ Future<void> saveUpdateState(UpdateState state) async {
           'failedFingerprint': state.failedFingerprint,
           'failedCount': state.failedCount,
           'failedAtMs': state.failedAtMs,
+          'lastSuccessfulCheckMs': state.lastSuccessfulCheckMs,
+          'lastCatalogFetchMs': state.lastCatalogFetchMs,
+          'lastCatalogTag': state.lastCatalogTag,
           'changelogVersion': state.changelogVersion,
           'changelogNotes': state.changelogNotes,
           'changelogFingerprint': state.changelogFingerprint,
@@ -969,9 +991,11 @@ Future<void> _quickRename(List<String> files) async {
     final settings = await loadSettings();
     await _initDiagnostics(settings);
     final sw = Stopwatch()..start();
-    log('start v$appVersion on ${Platform.operatingSystem} '
+    log('startup v$appVersion on ${Platform.operatingSystem} '
         '${Platform.operatingSystemVersion}, ${files.length} file(s) '
-        'via Explorer quick rename');
+        'via Explorer quick rename, '
+        'arch=${archFromDartVersion(Platform.version)}, '
+        'pid=$pid, elevated=unknown, hidden=true');
     final configJson = jsonEncode(settings.toJson());
     final items = files.map((f) => FileItem(File(f))).toList();
     // Date-only batch: propose a few at a time (local I/O).
@@ -1036,8 +1060,9 @@ Future<void> _quickRename(List<String> files) async {
     }
     log('done: $renamed of ${items.length} renamed in ${sw.elapsedMilliseconds} ms');
   } catch (e) {
-    log('failed: $e');
+    log('failed: $e [${errorCodeOf(e)}]');
   }
+  log('session end: reason=quick-rename');
   diag.flush();
 }
 
@@ -1386,11 +1411,36 @@ class _HomePageState extends State<HomePage>
   @override
   void didChangeMetrics() => _logDisplay('metrics changed');
 
+  DateTime? _lifecycleAwaySince;
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    diag.log('lifecycle: ${state.name}');
+    if (state == AppLifecycleState.resumed &&
+        _lifecycleAwaySince != null) {
+      diag.log('lifecycle: resumed after '
+          '${DateTime.now().difference(_lifecycleAwaySince!).inSeconds}s away');
+      _lifecycleAwaySince = null;
+    } else {
+      diag.log('lifecycle: ${state.name}');
+      if (state != AppLifecycleState.resumed) {
+        _lifecycleAwaySince ??= DateTime.now();
+      }
+    }
     diag.flush();
-    if (state == AppLifecycleState.resumed) _logDisplay('resumed');
+    if (state == AppLifecycleState.resumed) {
+      _logDisplay('resumed');
+      // Timers can stall while hidden/asleep: check now if
+      // the last attempt is old.
+      final last = _lastCheckAttemptAt;
+      if (last != null &&
+          DateTime.now().difference(last) >
+              const Duration(minutes: 15)) {
+        diag.log('update check: resumed with stale check '
+            '(last attempt ${ageLabel(last, DateTime.now())} ago), checking now');
+        diag.flush();
+        _checkUpdates(trigger: 'resumed');
+      }
+    }
     if (state == AppLifecycleState.detached) {
       _logSessionEnd('lifecycle-detached');
     }
@@ -1410,6 +1460,8 @@ class _HomePageState extends State<HomePage>
           '${Platform.numberOfProcessors} cpu(s), '
           'rust core ${() { try { return RustBridge.version(); } catch (_) { return 'not loaded'; } }()}, '
           'gpu=not-exposed-by-flutter, '
+          'arch=${archFromDartVersion(Platform.version)}, '
+          'pid=$pid, elevated=unknown, hidden=false, '
           '${widget.initialPaths.length} file(s) passed in');
       _logDisplay('startup');
       diag.flush();
@@ -1430,6 +1482,7 @@ class _HomePageState extends State<HomePage>
         _changelogFingerprint = _updateState.changelogFingerprint;
       });
       _checkUpdates(fresh: true, trigger: 'opening');
+      _startHeartbeat();
       // First-launch proof: the window is up and settings
       // loaded, so this build works. Arm the changelog toast,
       // drop the rollback backup, clear the pending record.
@@ -2264,23 +2317,41 @@ class _HomePageState extends State<HomePage>
         )
         .timeout(const Duration(seconds: 15));
     if (resp.statusCode == 304) return null;
-    if (resp.statusCode == 403 || resp.statusCode == 429) {
+    if (isRateLimitResponse(
+      statusCode: resp.statusCode,
+      remaining: resp.headers['x-ratelimit-remaining'],
+      retryAfter: resp.headers['retry-after'],
+    )) {
       _rateLimitWait = rateLimitDelay(
         retryAfterSeconds: resp.headers['retry-after'],
         resetEpochSeconds: resp.headers['x-ratelimit-reset'],
         nowUtc: DateTime.now().toUtc(),
       );
+      diag.log('update check: GitHub rate limit '
+          '(HTTP ${resp.statusCode}, '
+          'remaining=${resp.headers['x-ratelimit-remaining'] ?? 'unknown'}, '
+          'catalog stale since '
+          '${_updateState.lastCatalogFetchMs > 0 ? DateTime.fromMillisecondsSinceEpoch(_updateState.lastCatalogFetchMs).toIso8601String() : 'unknown'}, '
+          'last successful check '
+          '${_updateState.lastSuccessfulCheckMs > 0 ? DateTime.fromMillisecondsSinceEpoch(_updateState.lastSuccessfulCheckMs).toIso8601String() : 'unknown'})');
+      diag.flush();
       throw StateError('GitHub rate limit (HTTP ${resp.statusCode})');
     }
     if (resp.statusCode != 200) {
       throw StateError('HTTP ${resp.statusCode}');
     }
-    final etag = resp.headers['etag'] ?? '';
-    if (etag.isNotEmpty && etag != _updateState.etag) {
-      _updateState.etag = etag;
-      await saveUpdateState(_updateState);
-    }
     final body = jsonDecode(resp.body) as Map<String, dynamic>;
+    if (!releaseIsUsable(
+      draft: body['draft'] == true,
+      prerelease: body['prerelease'] == true,
+    )) {
+      // Never install a draft/prerelease; drop the ETag so
+      // the next periodic check fetches fresh instead of
+      // 304-hiding a later stable release behind this one.
+      _updateState.etag = '';
+      await saveUpdateState(_updateState);
+      throw StateError('latest release is a draft/prerelease, skipped');
+    }
     final tag =
         ((body['tag_name'] as String?) ?? '').replaceAll(RegExp(r'^v'), '');
     if (tag.isEmpty) throw StateError('no releases found');
@@ -2291,8 +2362,26 @@ class _HomePageState extends State<HomePage>
     final assetUrl =
         asset == null ? '' : (asset['browser_download_url'] as String?) ?? '';
     if (asset == null || assetUrl.isEmpty) {
+      // The ETag must not be kept here: a 304 on the next
+      // periodic check would hide this asset appearing later
+      // (for example the Mac DMG still uploading). Clear it
+      // so the next check fetches fresh.
+      _updateState.etag = '';
+      await saveUpdateState(_updateState);
+      diag.log('update check: asset $expected missing on '
+          'v$tag; ETag cleared so the next check refetches');
+      diag.flush();
       throw StateError('update file $expected not found on the releases page');
     }
+    // ETag is stored only after tag + exact asset validated.
+    final etag = resp.headers['etag'] ?? '';
+    if (etag.isNotEmpty && etag != _updateState.etag) {
+      _updateState.etag = etag;
+    }
+    _updateState.lastCatalogFetchMs =
+        DateTime.now().millisecondsSinceEpoch;
+    _updateState.lastCatalogTag = tag;
+    await saveUpdateState(_updateState);
     return (
       tag: tag,
       asset: asset,
@@ -2325,6 +2414,29 @@ class _HomePageState extends State<HomePage>
     updateStage = null;
   }
 
+  DateTime? _lastCheckAttemptAt;
+  Timer? _heartbeatTimer;
+
+  /// Idle heartbeat every 10 min: proves the hidden app is
+  /// alive and carries update-catalog freshness, so a log
+  /// gap means sleep/hang, not quiet success.
+  void _startHeartbeat() {
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = Timer.periodic(const Duration(minutes: 10), (_) {
+      if (!mounted) return;
+      diag.log('heartbeat uptime='
+          '${DateTime.now().difference(_sessionStart).inMinutes}m '
+          'busy=$_updateBusy checking=$updateChecking '
+          'downloading=$updateDownloading '
+          'last_successful_check_age='
+          '${ageLabel(_updateState.lastSuccessfulCheckMs > 0 ? DateTime.fromMillisecondsSinceEpoch(_updateState.lastSuccessfulCheckMs) : null, DateTime.now())} '
+          'catalog_age='
+          '${ageLabel(_updateState.lastCatalogFetchMs > 0 ? DateTime.fromMillisecondsSinceEpoch(_updateState.lastCatalogFetchMs) : null, DateTime.now())} '
+          'catalog_tag=${_updateState.lastCatalogTag.isEmpty ? 'unknown' : 'v${_updateState.lastCatalogTag}'}');
+      diag.flush();
+    });
+  }
+
   /// Automatic (opening + periodic) and manual check. A found
   /// update installs itself; manual only changes deferrals.
   Future<void> _checkUpdates(
@@ -2338,6 +2450,12 @@ class _HomePageState extends State<HomePage>
     }
     final checkSw = Stopwatch()..start();
     final checkTrigger = manual ? 'manual' : trigger;
+    _lastCheckAttemptAt = DateTime.now();
+    diag.log('update check started: trigger=$checkTrigger '
+        'fresh=${manual || fresh} '
+        'catalog_age=${ageLabel(_updateState.lastCatalogFetchMs > 0 ? DateTime.fromMillisecondsSinceEpoch(_updateState.lastCatalogFetchMs) : null, DateTime.now())} '
+        'last_successful_check=${_updateState.lastSuccessfulCheckMs > 0 ? DateTime.fromMillisecondsSinceEpoch(_updateState.lastSuccessfulCheckMs).toIso8601String() : 'unknown'}');
+    diag.flush();
     _updateTimer?.cancel();
     setState(() {
       updateChecking = true;
@@ -2349,7 +2467,17 @@ class _HomePageState extends State<HomePage>
       // update found (and deferred) in a previous session.
       final latest = await _fetchLatestRelease(manual: manual || fresh);
       _updateFailures = 0;
+      _updateState.lastSuccessfulCheckMs =
+          DateTime.now().millisecondsSinceEpoch;
+      if (latest != null) {
+        await saveUpdateState(_updateState);
+      }
       if (latest == null) {
+        await saveUpdateState(_updateState);
+        diag.log('update check ($checkTrigger): release unchanged '
+            '(ETag), catalog_age=${ageLabel(_updateState.lastCatalogFetchMs > 0 ? DateTime.fromMillisecondsSinceEpoch(_updateState.lastCatalogFetchMs) : null, DateTime.now())} '
+            'catalog_tag=${_updateState.lastCatalogTag.isEmpty ? 'unknown' : 'v${_updateState.lastCatalogTag}'}');
+        diag.flush();
         // 304: nothing changed since the last check.
         _updateResult = _updateResult == 'not checked yet'
             ? 'up to date'
@@ -2362,13 +2490,33 @@ class _HomePageState extends State<HomePage>
       }
       final tag = latest.tag;
       final fingerprint = fingerprintFromAsset(latest.asset);
-      // First check with patch detection on this version: the
-      // current release asset is the baseline, so only a later
-      // same-version re-upload counts as a patched build.
-      if (updateVersionSame(tag, appVersion) &&
-          (_updateState.installedFingerprint.isEmpty ||
-              !_updateState.installedFingerprint.startsWith(
-                  '${expectedUpdateAssetName(appVersion, Platform.isMacOS)}|'))) {
+      // Baseline: first sighting on this version, or this copy
+      // was installed after the asset was uploaded (manual
+      // install of the patched build) — re-baseline instead of
+      // reinstalling itself. version.txt beside the exe is
+      // written at install time; the exe time is the fallback.
+      DateTime? installMarkerTime;
+      try {
+        final marker =
+            File(p.join(p.dirname(Platform.resolvedExecutable), 'version.txt'));
+        installMarkerTime = marker.existsSync()
+            ? marker.statSync().modified
+            : File(Platform.resolvedExecutable).statSync().modified;
+      } catch (_) {}
+      if (shouldRebaselineInstalled(
+        sameVersion: updateVersionSame(tag, appVersion),
+        installedFingerprint: _updateState.installedFingerprint,
+        expectedAssetName:
+            expectedUpdateAssetName(appVersion, Platform.isMacOS),
+        installMarkerTime: installMarkerTime,
+        assetUpdatedAt:
+            DateTime.tryParse((latest.asset['updated_at'] as String?) ?? ''),
+      )) {
+        if (_updateState.installedFingerprint != fingerprint) {
+          diag.log('update check: installed baseline set to '
+              '${shortFingerprint(fingerprint)} '
+              '(first sighting or installed after upload)');
+        }
         _updateState.installedFingerprint = fingerprint;
         await saveUpdateState(_updateState);
       }
@@ -2450,7 +2598,7 @@ class _HomePageState extends State<HomePage>
       final retry = _rateLimitWait ??
           updateCheckDelay(_updateFailures, 0.5);
       _updateResult = 'check failed, retry in ~${retry.inMinutes} min';
-      diag.log('update check failed ($checkTrigger, ${checkSw.elapsedMilliseconds} ms): $msg [${errorCodeOf(e)}]; retry in ~${retry.inMinutes} min');
+      diag.log('update check failed ($checkTrigger, ${checkSw.elapsedMilliseconds} ms): $msg [${errorCodeOf(e)}]; retry in ~${retry.inMinutes} min, catalog stale since ${_updateState.lastCatalogFetchMs > 0 ? DateTime.fromMillisecondsSinceEpoch(_updateState.lastCatalogFetchMs).toIso8601String() : 'unknown'}');
       diag.flush();
       setState(() => updateStatus =
           'Could not check for updates ($msg). Retrying in ~${retry.inMinutes} min.');
@@ -3203,6 +3351,7 @@ class _HomePageState extends State<HomePage>
     diag.flush();
     _updateTimer?.cancel();
     _deferTimer?.cancel();
+    _heartbeatTimer?.cancel();
     _settingsSaveTimer?.cancel();
     _tabs.dispose();
     _settingsScroll.dispose();

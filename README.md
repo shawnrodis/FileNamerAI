@@ -74,6 +74,22 @@ file data.
 
 ## Updates
 
+Patched 2026-12-28: diagnostics and update-check hardening.
+The log now carries arch/pid/hidden at startup (quick rename
+included, with a session-end line), update check start/result
+with catalog age and last successful check, a 10-minute
+heartbeat, and repeated identical lines are throttled with a
+summary instead of flooding the log. Crash logs in Downloads
+are pruned to the newest 10 across runs. Update checks no
+longer keep an ETag for a release whose installer is missing
+(a later upload could be hidden behind a 304),
+drafts/prereleases are refused, only a real GitHub rate
+limit is treated as one, a manual install of a patched build
+re-baselines instead of reinstalling itself, and resuming
+after sleep/hidden re-checks if the last check is stale.
+Same v1.4.13, rebuilt in place; the in-app update check
+offers it as a patched build.
+
 Patched 2026-12-27: document batches pipeline two files at a
 time instead of going to Ollama strictly one at a time — while
 one file is being named, the next is already being read and
