@@ -1451,6 +1451,8 @@ class _HomePageState extends State<HomePage>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _tabs = TabController(length: 2, vsync: this);
+    _tabs.addListener(
+        () => _onTabChanged(const ['Rename', 'Settings']));
     loadSettings().then((s) async {
       await _initDiagnostics(s);
       diag.log('startup v$appVersion on ${Platform.operatingSystem} '
@@ -1465,6 +1467,8 @@ class _HomePageState extends State<HomePage>
           '${widget.initialPaths.length} file(s) passed in');
       _logDisplay('startup');
       diag.flush();
+      _lastTabLogged = 0;
+      _logNav('Rename');
       if (!mounted) return;
       setState(() {
         settings = s;
@@ -1753,6 +1757,7 @@ class _HomePageState extends State<HomePage>
   }
 
   Future<void> _resetSettings() async {
+    _logAction('reset-settings', 'hit');
     setState(() {
       settings = Settings();
       _settingsVersion++;
@@ -1764,6 +1769,7 @@ class _HomePageState extends State<HomePage>
   }
 
   Future<void> _checkOllama() async {
+    _logAction('check-ollama', 'hit');
     setState(() {
       ollamaBusy = true;
       ollamaStatus = 'Checking…';
@@ -1915,6 +1921,7 @@ class _HomePageState extends State<HomePage>
   }
 
   Future<void> _pickFiles() async {
+    _logAction('add-files', 'hit');
     final result = await FilePicker.platform.pickFiles(allowMultiple: true);
     if (result == null) return;
     final added = await _addPaths(result.paths.whereType<String>().toList());
@@ -2048,6 +2055,7 @@ class _HomePageState extends State<HomePage>
   }
 
   Future<void> _proposeAll() async {
+    _logAction('propose-all', 'hit');
     if (items.isEmpty) {
       _setLog('No files to name.');
       return;
@@ -2156,6 +2164,7 @@ class _HomePageState extends State<HomePage>
   }
 
   Future<void> _renameAll() async {
+    _logAction('rename-all', 'hit');
     final sw = Stopwatch()..start();
     var renamed = 0;
     var failed = 0;
@@ -2416,6 +2425,38 @@ class _HomePageState extends State<HomePage>
 
   DateTime? _lastCheckAttemptAt;
   Timer? _heartbeatTimer;
+
+  final ActionLogThrottle _actionThrottle = ActionLogThrottle();
+  int _lastTabLogged = -1;
+
+  /// Screen-enter line (tab mismatch diagnosis): which
+  /// screen the user is actually on, throttled/sanitized.
+  void _logNav(String screen) {
+    final name = sanitizeActionName(screen);
+    if (!_actionThrottle.allow('nav:$name', DateTime.now())) return;
+    diag.log('nav enter: screen=$name');
+    diag.flush();
+  }
+
+  /// Button hit + outcome. [result] is a short outcome slug
+  /// (started/ok/failed/skipped), never user content.
+  void _logAction(String action, String result) {
+    final name = sanitizeActionName(action);
+    if (!_actionThrottle.allow('action:$name:$result', DateTime.now())) {
+      return;
+    }
+    diag.log('action: $name result=${sanitizeActionName(result)}');
+    diag.flush();
+  }
+
+  void _onTabChanged(List<String> names) {
+    if (_tabs.indexIsChanging) return;
+    final i = _tabs.index;
+    if (i == _lastTabLogged || i < 0 || i >= names.length) return;
+    _lastTabLogged = i;
+    _logNav(names[i]);
+  }
+
 
   // Button lock: set synchronously on press / update start,
   // before any await, so a double-click in the same frame
@@ -3269,6 +3310,7 @@ class _HomePageState extends State<HomePage>
       _openUrl('https://github.com/shawnrodis/FileNamerAI/releases/latest');
 
   Future<void> _dismissChangelog() async {
+    _logAction('dismiss-changelog', 'hit');
     final fp = _changelogFingerprint;
     setState(() {
       _changelogVersion = '';
@@ -3282,6 +3324,7 @@ class _HomePageState extends State<HomePage>
   }
 
   Future<void> _copyDiagnosticsLog() async {
+    _logAction('copy-log', 'hit');
     try {
       final text = diag.copyText();
       if (text.isEmpty) {
@@ -3312,6 +3355,7 @@ class _HomePageState extends State<HomePage>
   /// Nothing is sent by the app (no token, no API call): the
   /// user reviews/edits the form in the browser and submits.
   Future<void> _sendDiagnosticsLog() async {
+    _logAction('send-log', 'hit');
     try {
       final url = buildSendLogIssueUrl(
         repo: 'shawnrodis/FileNamerAI',
@@ -3331,6 +3375,7 @@ class _HomePageState extends State<HomePage>
   }
 
   Future<void> _openDiagnosticsLog() async {
+    _logAction('open-log', 'hit');
     try {
       diag.flush();
       final file = File(diag.path);
@@ -3370,6 +3415,7 @@ class _HomePageState extends State<HomePage>
   }
 
   Future<void> _checkMenu() async {
+    _logAction('check-menu', 'hit');
     if (!Platform.isWindows) return;
     try {
       final installed = RustBridge.menuInstalled();
@@ -3387,6 +3433,7 @@ class _HomePageState extends State<HomePage>
   }
 
   Future<void> _addMenu() async {
+    _logAction('add-menu', 'hit');
     if (!Platform.isWindows) return;
     try {
       await RustBridge.installMenu(Platform.resolvedExecutable);
@@ -3401,6 +3448,7 @@ class _HomePageState extends State<HomePage>
   }
 
   Future<void> _removeMenu() async {
+    _logAction('remove-menu', 'hit');
     if (!Platform.isWindows) return;
     try {
       await RustBridge.uninstallMenu();
@@ -3467,6 +3515,7 @@ class _HomePageState extends State<HomePage>
   Directory _screenshotDir() => _downloadsDir();
 
   Future<void> _openScreenshotFolder() async {
+    _logAction('open-screenshot-folder', 'hit');
     final dir = _screenshotDir();
     try {
       await dir.create(recursive: true);
@@ -3486,6 +3535,7 @@ class _HomePageState extends State<HomePage>
   }
 
   Future<void> _captureAllTabs() async {
+    _logAction('capture-all', 'hit');
     if (_capturing) return;
     setState(() {
       _capturing = true;
