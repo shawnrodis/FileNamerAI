@@ -89,7 +89,10 @@ re-baselines instead of reinstalling itself, and resuming
 after sleep/hidden re-checks if the last check is stale.
 Updater buttons lock with progress once pressed or updating,
 so a double-click cannot retrigger them, and unlock at the
-terminal state. Same v1.4.13, rebuilt in place; the in-app
+terminal state. Screen-enter and major button hit/outcome
+lines are logged (throttled, sanitized) so a tab mismatch
+or dead button shows in the log. Same v1.4.13, rebuilt in
+place; the in-app
 update check offers it as a patched build.
 
 Patched 2026-12-27: document batches pipeline two files at a
