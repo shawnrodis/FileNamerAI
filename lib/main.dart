@@ -403,6 +403,15 @@ Future<void> saveSettings(Settings s) async {
 
 final DiagnosticsLog diag = DiagnosticsLog();
 
+/// Real Downloads folder: Rust core resolves the Windows
+/// Known Folder (SHGetKnownFolderPath, no process spawn);
+/// Dart fallback is ~/Downloads. The old Dart `reg query`
+/// flashed a console window on Windows.
+Directory _downloadsDir() {
+  final fromCore = RustBridge.downloadsDir();
+  return fromCore.isNotEmpty ? Directory(fromCore) : resolveDownloadsDir();
+}
+
 Future<File> _diagnosticsFile() async {
   try {
     final dir = await _supportDir();
@@ -421,7 +430,7 @@ Future<void> _initDiagnostics(Settings s) async {
     // Rust panic writes its crash report there with the log
     // tail. Best effort: the core resolves Downloads itself
     // (Known Folder) if this never runs.
-    RustBridge.setCrashContext(resolveDownloadsDir().path, diag.path);
+    RustBridge.setCrashContext(_downloadsDir().path, diag.path);
   } catch (_) {}
 }
 
@@ -445,7 +454,7 @@ void _reportCrash(String kind, Object error, StackTrace? stack) {
     }
     diag.flush();
     final file = writeCrashReport(
-      dir: resolveDownloadsDir(),
+      dir: _downloadsDir(),
       appName: 'FileNamerAI',
       version: appVersion,
       kind: kind,
@@ -482,13 +491,16 @@ void _installCrashHandlers() {
 //  - dismissedFingerprint: a build that crashed on first launch
 //    (blocked from auto-reinstall; manual still works).
 //  - etag: last GitHub release ETag, for 304 periodic checks.
-//  - failedFingerprint/failedCount: builds that failed to land,
-//    auto-blocked after two failures (manual still works).
+//  - failedFingerprint/failedCount/failedAtMs: builds that
+//    failed to land, auto-blocked after two failures for at
+//    most 24h (manual still works; a new fingerprint is never
+//    blocked, a legacy record with no timestamp retries, and
+//    a proven install clears it — never permanent).
 //  - changelog*: the one dismissible post-update toast.
 // The pending record + marker files bridge the quit-and-relaunch
 // gap: before installing, the pending update (fingerprint,
 // version, notes, backup path, first-launch attempts) is
-// written; the Windows .bat / macOS helper promotes the pending
+// written; the Windows GUI helper / macOS helper promotes the pending
 // marker only after a proven install and deletes it on failure/
 // rollback. On the next start the app reconciles: landed +
 // first start = proof once the window is up (changelog armed,
@@ -503,6 +515,7 @@ class UpdateState {
   String etag;
   String failedFingerprint;
   int failedCount;
+  int failedAtMs;
   String changelogVersion;
   String changelogNotes;
   String changelogFingerprint;
@@ -513,6 +526,7 @@ class UpdateState {
     this.etag = '',
     this.failedFingerprint = '',
     this.failedCount = 0,
+    this.failedAtMs = 0,
     this.changelogVersion = '',
     this.changelogNotes = '',
     this.changelogFingerprint = '',
@@ -603,6 +617,7 @@ Future<UpdateState> loadUpdateState() async {
       state.etag = (j['etag'] as String?) ?? '';
       state.failedFingerprint = (j['failedFingerprint'] as String?) ?? '';
       state.failedCount = (j['failedCount'] as int?) ?? 0;
+      state.failedAtMs = (j['failedAtMs'] as int?) ?? 0;
       state.changelogVersion = (j['changelogVersion'] as String?) ?? '';
       state.changelogNotes = (j['changelogNotes'] as String?) ?? '';
       state.changelogFingerprint =
@@ -625,6 +640,7 @@ Future<void> saveUpdateState(UpdateState state) async {
           'etag': state.etag,
           'failedFingerprint': state.failedFingerprint,
           'failedCount': state.failedCount,
+          'failedAtMs': state.failedAtMs,
           'changelogVersion': state.changelogVersion,
           'changelogNotes': state.changelogNotes,
           'changelogFingerprint': state.changelogFingerprint,
@@ -1392,6 +1408,22 @@ class _HomePageState extends State<HomePage>
   /// backup, block that build from auto-reinstalling, exit.
   /// Not landed: count the failure (auto-blocked after two).
   Future<void> _reconcilePendingUpdate() async {
+    // Fold the Windows GUI helper's log into diagnostics, so
+    // its pid/mode/proof lines survive the relaunch.
+    try {
+      final helperLog = File(p.join(Directory.systemTemp.path,
+          'filenamer-update-helper.log'));
+      if (await helperLog.exists()) {
+        final lines =
+            (await helperLog.readAsString()).trim().split('\n');
+        for (final line in lines.length > 12
+            ? lines.sublist(lines.length - 12)
+            : lines) {
+          if (line.trim().isNotEmpty) diag.log('update $line');
+        }
+        await helperLog.delete();
+      }
+    } catch (_) {}
     final pending = await loadPendingUpdate();
     if (pending == null || pending.fingerprint.isEmpty) return;
     var markerFp = '';
@@ -1428,6 +1460,8 @@ class _HomePageState extends State<HomePage>
         _updateState.dismissedFingerprint = pending.fingerprint;
         _updateState.failedFingerprint = pending.fingerprint;
         _updateState.failedCount = 2;
+        _updateState.failedAtMs =
+            DateTime.now().millisecondsSinceEpoch;
         await saveUpdateState(_updateState);
         await clearPendingUpdate();
         try {
@@ -1449,12 +1483,21 @@ class _HomePageState extends State<HomePage>
     diag.log('update: v${pending.version} did not land; '
         'counting the failure');
     diag.flush();
-    if (_updateState.failedFingerprint == pending.fingerprint) {
+    final quarantineExpired = _updateState.failedAtMs > 0 &&
+        DateTime.now().millisecondsSinceEpoch - _updateState.failedAtMs >=
+            updateQuarantineWindow.inMilliseconds;
+    if (_updateState.failedFingerprint == pending.fingerprint &&
+        !quarantineExpired &&
+        _updateState.failedAtMs > 0) {
       _updateState.failedCount++;
     } else {
+      // New fingerprint, expired quarantine, or a legacy
+      // no-timestamp record: this failure starts a fresh
+      // count instead of extending an old block forever.
       _updateState.failedFingerprint = pending.fingerprint;
       _updateState.failedCount = 1;
     }
+    _updateState.failedAtMs = DateTime.now().millisecondsSinceEpoch;
     await saveUpdateState(_updateState);
     await clearPendingUpdate();
     try {
@@ -1474,6 +1517,7 @@ class _HomePageState extends State<HomePage>
     if (_updateState.failedFingerprint == pending.fingerprint) {
       _updateState.failedFingerprint = '';
       _updateState.failedCount = 0;
+      _updateState.failedAtMs = 0;
     }
     _updateState.changelogVersion = pending.version;
     _updateState.changelogNotes = pending.notes;
@@ -1503,6 +1547,28 @@ class _HomePageState extends State<HomePage>
     }
   }
 
+  /// Spawn the Windows GUI update helper (no console at all)
+  /// from a temp copy, so the installer can overwrite the
+  /// install folder. Returns its pid, or null when the helper
+  /// exe is not present (a build from before it shipped, or a
+  /// partial install) — the caller then falls back to the
+  /// manual installer / keeps running. There is no batch-file
+  /// update helper anymore.
+  Future<int?> _spawnUpdateHelper(Map<String, dynamic> job) async {
+    final helperSrc = File(p.join(
+        p.dirname(Platform.resolvedExecutable), 'fna_update_helper.exe'));
+    if (!await helperSrc.exists()) return null;
+    final helperCopy = File(p.join(
+        Directory.systemTemp.path, 'fna_update_helper-$pid.exe'));
+    await helperSrc.copy(helperCopy.path);
+    final jobFile = File(p.join(
+        Directory.systemTemp.path, 'filenamer-update-job-$pid.json'));
+    job['log'] = p.join(
+        Directory.systemTemp.path, 'filenamer-update-helper.log');
+    await jobFile.writeAsString(jsonEncode(job));
+    return RustBridge.spawnHiddenExe(helperCopy.path, [jobFile.path]);
+  }
+
   /// Spawn the rollback helper for a crashed first launch and
   /// exit; the helper restores the backup and relaunches the
   /// old build. If the helper cannot spawn, keep running the
@@ -1519,7 +1585,7 @@ class _HomePageState extends State<HomePage>
         try {
           await Process.run('chmod', ['755', helper.path]);
         } catch (_) {}
-        await Process.start(
+        final proc = await Process.start(
           '/bin/sh',
           [
             helper.path,
@@ -1530,23 +1596,27 @@ class _HomePageState extends State<HomePage>
           ],
           mode: ProcessStartMode.detached,
         );
+        diag.log('update rollback: helper spawned pid=${proc.pid} '
+            'mode=detached exe=/bin/sh');
+        diag.flush();
         exit(0);
       } else {
         final exePath = Platform.resolvedExecutable;
-        final installDir = p.dirname(exePath);
-        final paths = [installDir, exePath, pending.backupPath];
-        if (!paths.every(windowsPathSafeForBat)) return;
-        final bat = File(
-            p.join(Directory.systemTemp.path, 'FileNamerAI-rollback.bat'));
-        await bat.writeAsString(windowsRollbackBatScript(
+        final helperPid = await _spawnUpdateHelper(
+            windowsRollbackHelperJob(
           pid: pid,
-          installDir: installDir,
+          installDir: p.dirname(exePath),
           exePath: exePath,
           backupDir: pending.backupPath,
         ));
-        final helperPid = RustBridge.spawnHiddenBat(bat.path);
+        if (helperPid == null) {
+          diag.log('update rollback: helper exe missing, '
+              'keeping the new build running');
+          diag.flush();
+          return;
+        }
         diag.log('update rollback: helper spawned pid=$helperPid '
-            'mode=create_no_window bat=${p.basename(bat.path)}');
+            'mode=create_no_window|detached exe=fna_update_helper.exe');
         diag.flush();
         exit(0);
       }
@@ -1596,17 +1666,32 @@ class _HomePageState extends State<HomePage>
     setState(() => ollamaBusy = false);
   }
 
-  Future<void> _openOllamaSite() async {
+  /// Open a URL in the browser. Windows uses rundll32 (a GUI
+  /// program), never `cmd /c start` — cmd is a console program
+  /// and flashed a console window, and a query string's &
+  /// would split its command anyway. Logs pid + mode.
+  Future<void> _openUrl(String url) async {
     try {
+      final Process proc;
+      final String mode;
       if (Platform.isWindows) {
-        await Process.start('cmd', ['/c', 'start', '', 'https://ollama.com']);
+        proc = await Process.start(
+            'rundll32', ['url.dll,FileProtocolHandler', url]);
+        mode = 'gui_rundll32';
       } else if (Platform.isMacOS) {
-        await Process.start('open', ['https://ollama.com']);
+        proc = await Process.start('open', [url]);
+        mode = 'open';
       } else {
-        await Process.start('xdg-open', ['https://ollama.com']);
+        proc = await Process.start('xdg-open', [url]);
+        mode = 'xdg-open';
       }
-    } catch (_) {}
+      diag.log('open url: pid=${proc.pid} mode=$mode');
+    } catch (e) {
+      diag.log('open url failed: $e [${errorCodeOf(e)}]');
+    }
   }
+
+  Future<void> _openOllamaSite() => _openUrl('https://ollama.com');
 
   Future<void> _downloadOllama() async {
     if (!Platform.isWindows) {
@@ -1621,7 +1706,10 @@ class _HomePageState extends State<HomePage>
       final path = await RustBridge.downloadOllamaInstaller();
       diag.log('ollama installer downloaded, launching');
       diag.flush();
-      await Process.start(path, []);
+      final proc =
+          await Process.start(path, [], mode: ProcessStartMode.detached);
+      diag.log('ollama installer spawned pid=${proc.pid} '
+          'mode=gui_detached');
       setState(() => ollamaSetupLog =
           'Ollama installer launched — complete its steps, then come back and Check again.');
     } catch (e) {
@@ -2207,10 +2295,17 @@ class _HomePageState extends State<HomePage>
         latestFingerprint: fingerprint,
       );
       // A build that failed to land / crashed twice is not
-      // auto-retried; manual Check/Reinstall still installs it.
-      final blocked = !manual &&
-          _updateState.failedFingerprint == fingerprint &&
-          _updateState.failedCount >= 2;
+      // auto-retried for up to 24h; manual Check/Reinstall
+      // still installs it, a new fingerprint is never blocked,
+      // and a legacy no-timestamp quarantine retries.
+      final blocked = updateQuarantineBlocks(
+        manual: manual,
+        fingerprint: fingerprint,
+        failedFingerprint: _updateState.failedFingerprint,
+        failedCount: _updateState.failedCount,
+        failedAtMs: _updateState.failedAtMs,
+        nowMs: DateTime.now().millisecondsSinceEpoch,
+      );
       if (newer || patched) {
         if (!manual &&
             _deferTimer?.isActive == true &&
@@ -2235,7 +2330,7 @@ class _HomePageState extends State<HomePage>
             '${blocked ? ' (auto blocked after failures)' : manual ? ' (manual)' : ' — installing automatically'}');
         diag.flush();
         setState(() => updateStatus = blocked
-            ? 'Update v$tag failed to install before, so it will not auto-retry. Use Reinstall / patch to try again.'
+            ? 'Update v$tag failed to install before, so auto-retry pauses for a day. Use Reinstall / patch to try now.'
             : patched
                 ? 'Patched build found — v$tag was rebuilt since you installed it. Installing automatically…'
                 : 'Update found: v$tag (you have v$appVersion). Installing automatically…');
@@ -2592,41 +2687,33 @@ class _HomePageState extends State<HomePage>
     } catch (_) {}
   }
 
-  /// Windows: silent NSIS install into the current install folder
-  /// + relaunch, via a .bat that waits for this process to exit,
-  /// backs up the install, proves the new build landed, and
-  /// rolls back on failure. Falls back to launching the
-  /// installer GUI when a path cannot be embedded safely in a
-  /// batch file, or the .bat cannot be spawned — the manual
-  /// path, never a silent dead end.
+  /// Windows: silent NSIS install into the current install
+  /// folder + relaunch, via the GUI helper exe
+  /// (fna_update_helper.exe, temp copy) that waits for this
+  /// process to exit, backs up the install, proves the new
+  /// build landed, and rolls back on failure. No batch file:
+  /// a GUI exe has no console to flash. Falls back to
+  /// launching the installer GUI when the helper is missing
+  /// or cannot spawn — the manual path, never a silent
+  /// dead end.
   Future<void> _installWindowsUpdate(File installer) async {
     final exePath = Platform.resolvedExecutable;
     final installDir = p.dirname(exePath);
     final pending = await _pendingMarkerFile();
     final marker = await _installedMarkerFile();
     final backupDir = p.join(Directory.systemTemp.path, 'FileNamerAI-rollback');
-    final paths = [
-      installer.path,
-      installDir,
-      exePath,
-      pending.path,
-      marker.path,
-      backupDir,
-    ];
-    if (paths.every(windowsPathSafeForBat)) {
-      try {
-        final bat =
-            File(p.join(Directory.systemTemp.path, 'FileNamerAI-update.bat'));
-        await bat.writeAsString(windowsUpdateBatScript(
-          pid: pid,
-          installerPath: installer.path,
-          installDir: installDir,
-          exePath: exePath,
-          pendingMarker: pending.path,
-          installedMarker: marker.path,
-          backupDir: backupDir,
-          expectedVersion: updateTag ?? '',
-        ));
+    try {
+      final helperPid = await _spawnUpdateHelper(windowsUpdateHelperJob(
+        pid: pid,
+        installerPath: installer.path,
+        installDir: installDir,
+        exePath: exePath,
+        pendingMarker: pending.path,
+        installedMarker: marker.path,
+        backupDir: backupDir,
+        expectedVersion: updateTag ?? '',
+      ));
+      if (helperPid != null) {
         setState(() {
           updateDownloading = false;
           updateStage =
@@ -2638,15 +2725,15 @@ class _HomePageState extends State<HomePage>
             'off, quitting to install and relaunch, '
             '${shortFingerprint(updateFingerprint)}');
         _logSessionEnd('update-install');
-        diag.flush();
-        final helperPid = RustBridge.spawnHiddenBat(bat.path);
         diag.log('update install: helper spawned pid=$helperPid '
-            'mode=create_no_window bat=${p.basename(bat.path)}');
+            'mode=create_no_window|detached exe=fna_update_helper.exe');
         diag.flush();
         exit(0);
-      } catch (_) {
-        // Fall through to the manual installer below.
       }
+      diag.log('update install: helper exe missing');
+    } catch (e) {
+      diag.log('update install: helper spawn failed: $e '
+          '[${errorCodeOf(e)}]');
     }
     setState(() {
       updateDownloading = false;
@@ -2658,8 +2745,11 @@ class _HomePageState extends State<HomePage>
     diag.log('update install: falling back to manual installer');
     diag.flush();
     try {
-      await Process.start(installer.path, [],
+      final proc = await Process.start(installer.path, [],
           mode: ProcessStartMode.detached);
+      diag.log('update install: manual installer spawned '
+          'pid=${proc.pid} mode=gui_detached');
+      diag.flush();
       exit(0);
     } catch (_) {
       setState(() => updateStatus =
@@ -2787,7 +2877,7 @@ class _HomePageState extends State<HomePage>
           '${shortFingerprint(updateFingerprint)}');
       _logSessionEnd('update-install');
       diag.flush();
-      await Process.start(
+      final helperProc = await Process.start(
         '/bin/sh',
         [
           helper.path,
@@ -2803,6 +2893,9 @@ class _HomePageState extends State<HomePage>
         ],
         mode: ProcessStartMode.detached,
       );
+      diag.log('update install: helper spawned pid=${helperProc.pid} '
+          'mode=detached exe=/bin/sh');
+      diag.flush();
       exit(0);
     } catch (e) {
       final msg = e is StateError ? e.message : '$e';
@@ -2828,11 +2921,16 @@ class _HomePageState extends State<HomePage>
     try {
       if (Platform.isMacOS) {
         final cmd = macOpenCommand(path);
-        await Process.start(cmd[0], cmd.sublist(1));
+        final proc = await Process.start(cmd[0], cmd.sublist(1));
+        diag.log('manual update: opened dmg pid=${proc.pid} mode=open');
         setState(() => updateStatus =
             'Disk image opened — drag FileNamerAI into Applications to update, then relaunch it.');
       } else {
-        await Process.start(path, [], mode: ProcessStartMode.detached);
+        final proc =
+            await Process.start(path, [], mode: ProcessStartMode.detached);
+        diag.log('manual update: installer spawned pid=${proc.pid} '
+            'mode=gui_detached');
+        diag.flush();
         exit(0);
       }
     } catch (_) {
@@ -2841,18 +2939,8 @@ class _HomePageState extends State<HomePage>
     }
   }
 
-  Future<void> _openReleasesPage() async {
-    const url = 'https://github.com/shawnrodis/FileNamerAI/releases/latest';
-    try {
-      if (Platform.isWindows) {
-        await Process.start('cmd', ['/c', 'start', '', url]);
-      } else if (Platform.isMacOS) {
-        await Process.start('open', [url]);
-      } else {
-        await Process.start('xdg-open', [url]);
-      }
-    } catch (_) {}
-  }
+  Future<void> _openReleasesPage() =>
+      _openUrl('https://github.com/shawnrodis/FileNamerAI/releases/latest');
 
   Future<void> _dismissChangelog() async {
     final fp = _changelogFingerprint;
@@ -2869,24 +2957,34 @@ class _HomePageState extends State<HomePage>
 
   Future<void> _copyDiagnosticsLog() async {
     try {
-      final text = diag.readAll();
+      final text = diag.copyText();
       if (text.isEmpty) {
         setState(() => _diagStatus = 'Log is empty — nothing to copy yet.');
         return;
       }
       await Clipboard.setData(ClipboardData(text: text));
-      setState(() => _diagStatus =
-          'Log copied (${text.length} characters). Paste it wherever it was asked for.');
+      final back = await Clipboard.getData(Clipboard.kTextPlain);
+      final ok = back?.text == text;
+      diag.log('diagnostics copy: chars=${text.length} '
+          'readback=${back?.text?.length ?? 0} ok=$ok');
+      diag.flush();
+      if (!mounted) return;
+      setState(() => _diagStatus = ok
+          ? 'Log copied (${text.length} characters, newest lines). '
+              'Paste it wherever it was asked for.'
+          : 'Copy may not have landed — clipboard readback differed. '
+              'Try Copy log again.');
     } catch (e) {
-      setState(() => _diagStatus = 'Could not copy log: $e');
+      diag.log('diagnostics copy failed: $e [${errorCodeOf(e)}]');
+      if (mounted) {
+        setState(() => _diagStatus = 'Could not copy log: $e');
+      }
     }
   }
 
   /// Open a prefilled GitHub issue with the recent log tail.
   /// Nothing is sent by the app (no token, no API call): the
   /// user reviews/edits the form in the browser and submits.
-  /// Windows uses rundll32, not cmd /c start, so the query
-  /// string's & cannot split the command.
   Future<void> _sendDiagnosticsLog() async {
     try {
       final url = buildSendLogIssueUrl(
@@ -2896,14 +2994,7 @@ class _HomePageState extends State<HomePage>
         os: Platform.operatingSystem,
         logText: redactSensitive(diag.readAll()),
       );
-      if (Platform.isWindows) {
-        await Process.start(
-            'rundll32', ['url.dll,FileProtocolHandler', url]);
-      } else if (Platform.isMacOS) {
-        await Process.start('open', [url]);
-      } else {
-        await Process.start('xdg-open', [url]);
-      }
+      await _openUrl(url);
       diag.log('send log: opened prefilled GitHub issue');
       setState(() => _diagStatus =
           'Opened a prefilled GitHub issue — review the log '
@@ -2921,13 +3012,21 @@ class _HomePageState extends State<HomePage>
         await file.parent.create(recursive: true);
         await file.writeAsString('');
       }
+      final Process proc;
+      final String mode;
       if (Platform.isWindows) {
-        await Process.start('cmd', ['/c', 'start', '', diag.path]);
+        // explorer.exe is a GUI program; cmd /c start flashed
+        // a console. /select shows the log in its folder.
+        proc = await Process.start('explorer.exe', ['/select,${diag.path}']);
+        mode = 'gui_explorer';
       } else if (Platform.isMacOS) {
-        await Process.start('open', [diag.path]);
+        proc = await Process.start('open', [diag.path]);
+        mode = 'open';
       } else {
-        await Process.start('xdg-open', [diag.path]);
+        proc = await Process.start('xdg-open', [diag.path]);
+        mode = 'xdg-open';
       }
+      diag.log('open log: pid=${proc.pid} mode=$mode');
       setState(() => _diagStatus = 'Opened ${diag.path}');
     } catch (e) {
       setState(() => _diagStatus = 'Could not open log: $e');
@@ -3028,14 +3127,16 @@ class _HomePageState extends State<HomePage>
   // Stable filenames, overwritten
   // each run, in the Downloads folder.
 
-  Directory _screenshotDir() => resolveDownloadsDir();
+  Directory _screenshotDir() => _downloadsDir();
 
   Future<void> _openScreenshotFolder() async {
     final dir = _screenshotDir();
     try {
       await dir.create(recursive: true);
-      await Process.start(
+      final proc = await Process.start(
           Platform.isWindows ? 'explorer.exe' : 'open', [dir.path]);
+      diag.log('open screenshot folder: pid=${proc.pid} '
+          'mode=${Platform.isWindows ? 'gui_explorer' : 'open'}');
     } catch (e) {
       if (mounted) {
         setState(() => _shotStatus = 'Could not open folder: $e');

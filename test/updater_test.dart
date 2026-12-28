@@ -5,8 +5,8 @@
 // macOS open-the-.dmg command) and the v1.4.12 auto-update:
 // same-version patch fingerprint, per-asset dismiss, SHA-256
 // digest verification, macOS bundle derivation + helper script
-// (swap/quarantine/rollback, no escaped dollars), and the
-// Windows silent-install bat.
+// (swap/quarantine/rollback, no escaped dollars), the Windows
+// GUI update helper job, and the failed-update quarantine.
 // Run with: flutter test (CI runs this in windows.yml).
 
 import 'package:filenamer_ai_flutter/updater.dart';
@@ -259,59 +259,88 @@ void main() {
     });
   });
 
-  group('windows update bat', () {
-    final bat = windowsUpdateBatScript(
-      pid: 1234,
-      installerPath:
-          r'C:\Users\x\AppData\Local\Temp\FileNamerAI-Setup-v1.4.13.exe',
-      installDir: r'C:\Users\x\AppData\Local\FileNamerAI',
-      exePath:
-          r'C:\Users\x\AppData\Local\FileNamerAI\filenamer_ai_flutter.exe',
-      pendingMarker: r'C:\Users\x\pending.txt',
-      installedMarker: r'C:\Users\x\installed.txt',
-      backupDir: r'C:\Users\x\AppData\Local\Temp\FileNamerAI-rollback',
-      expectedVersion: '1.4.13',
-    );
+  group('windows GUI update helper job', () {
+    test('update job carries every helper field, paths verbatim', () {
+      final job = windowsUpdateHelperJob(
+        pid: 1234,
+        installerPath:
+            r'C:\Users\x y\Temp\FileNamerAI-Setup-v1.4.13.exe',
+        installDir: r'C:\Users\x y\AppData\Local\FileNamerAI',
+        exePath:
+            r'C:\Users\x y\AppData\Local\FileNamerAI\filenamer_ai_flutter.exe',
+        pendingMarker: r'C:\Users\x y\pending.txt',
+        installedMarker: r'C:\Users\x y\installed.txt',
+        backupDir: r'C:\Users\x y\Temp\FileNamerAI-rollback',
+        expectedVersion: '1.4.13',
+      );
+      expect(job['mode'], 'update');
+      expect(job['pid'], 1234);
+      expect(job['expected_version'], '1.4.13');
+      // Spaces/% in paths are fine: JSON, never a batch file.
+      expect(job['install_dir'], contains('x y'));
+    });
+    test('rollback job restores the backup and relaunches', () {
+      final job = windowsRollbackHelperJob(
+        pid: 42,
+        installDir: r'C:\Users\x\AppData\Local\FileNamerAI',
+        exePath:
+            r'C:\Users\x\AppData\Local\FileNamerAI\filenamer_ai_flutter.exe',
+        backupDir: r'C:\Users\x\AppData\Local\Temp\FileNamerAI-rollback',
+      );
+      expect(job['mode'], 'rollback');
+      expect(job['backup_dir'], endsWith('FileNamerAI-rollback'));
+    });
+  });
 
-    test('waits for the app, installs silently, relaunches', () {
-      expect(bat.contains('Wait-Process -Id %FNAI_PID%'), isTrue);
-      expect(bat.contains('set "FNAI_PID=1234"'), isTrue);
-      // /S silent, /D= install folder last and unquoted (NSIS rule).
-      expect(bat.contains('"%FNAI_INSTALLER%" /S /D=%FNAI_INSTDIR%'), isTrue);
-      expect(bat.contains('start "" "%FNAI_EXE%"'), isTrue);
+  group('updateQuarantineBlocks', () {
+    const fp = 'FileNamerAI-Setup-v1.4.13.exe|1|t|sha256:aaa';
+    const now = 1000000000000;
+    bool blocks({
+      bool manual = false,
+      String fingerprint = fp,
+      String failedFingerprint = fp,
+      int failedCount = 2,
+      int failedAtMs = now - 3600000,
+      int nowMs = now,
+    }) =>
+        updateQuarantineBlocks(
+          manual: manual,
+          fingerprint: fingerprint,
+          failedFingerprint: failedFingerprint,
+          failedCount: failedCount,
+          failedAtMs: failedAtMs,
+          nowMs: nowMs,
+        );
+    test('same fingerprint, two failures, inside 24h: blocked', () {
+      expect(blocks(), isTrue);
+      expect(blocks(failedCount: 5), isTrue);
     });
-    test('marker promoted only on proof, deleted on failure', () {
-      expect(bat.contains('move /Y "%FNAI_PENDING%" "%FNAI_MARKER%"'),
-          isTrue);
-      expect(bat.contains('del "%FNAI_PENDING%"'), isTrue);
-      // Proof: exit code, exe present, version.txt at the
-      // expected version and changed from the old marker.
-      expect(bat.contains('set FNAI_RC=%ERRORLEVEL%'), isTrue);
-      expect(bat.contains('if not "%FNAI_RC%"=="0" goto failed'), isTrue);
-      expect(bat.contains('version.txt'), isTrue);
-      expect(
-          bat.contains('if not "%FNAI_NEWVER%"=="%FNAI_VERSION%" goto failed'),
-          isTrue);
-      expect(bat.contains('set "FNAI_VERSION=1.4.13"'), isTrue);
+    test('manual always installs; one failure never blocks', () {
+      expect(blocks(manual: true), isFalse);
+      expect(blocks(failedCount: 1), isFalse);
+      expect(blocks(failedCount: 0), isFalse);
     });
-    test('backs up first, rolls back on failure, keeps backup', () {
+    test('a new fingerprint is never blocked by the old one', () {
       expect(
-          bat.contains(
-              'robocopy "%FNAI_INSTDIR%" "%FNAI_BACKUP%" /E'),
-          isTrue);
-      expect(
-          bat.contains(
-              'robocopy "%FNAI_BACKUP%" "%FNAI_INSTDIR%" /MIR'),
-          isTrue);
-      // Backup survives a proven install (first-launch guard).
-      final relaunch = bat.indexOf(':relaunch');
-      expect(bat.substring(relaunch).contains('rmdir'), isFalse);
+          blocks(
+              fingerprint:
+                  'FileNamerAI-Setup-v1.4.13.exe|2|t|sha256:bbb'),
+          isFalse);
     });
-    test('paths safe/unsafe for embedding in a bat', () {
-      expect(windowsPathSafeForBat(r'C:\Users\x\File Namer AI'), isTrue);
-      expect(windowsPathSafeForBat(r'C:\Users\%USERNAME%\app'), isFalse);
-      expect(windowsPathSafeForBat('C:\\Users\\"x"\\app'), isFalse);
-      expect(windowsPathSafeForBat(''), isFalse);
+    test('expiry: at/after 24h it retries, never permanent', () {
+      expect(
+          blocks(
+              failedAtMs:
+                  now - updateQuarantineWindow.inMilliseconds + 1),
+          isTrue);
+      expect(
+          blocks(
+              failedAtMs: now - updateQuarantineWindow.inMilliseconds),
+          isFalse);
+      expect(blocks(failedAtMs: now - 7 * 24 * 3600000), isFalse);
+    });
+    test('legacy no-timestamp quarantine retries', () {
+      expect(blocks(failedAtMs: 0), isFalse);
     });
   });
 
@@ -377,20 +406,10 @@ void main() {
       expect(changelogExcerpt(''), '');
       expect(changelogExcerpt('x' * 300).length, 218);
     });
-    test('rollback scripts restore the backup and relaunch', () {
-      final bat = windowsRollbackBatScript(
-        pid: 42,
-        installDir: r'C:\Users\x\AppData\Local\FileNamerAI',
-        exePath:
-            r'C:\Users\x\AppData\Local\FileNamerAI\filenamer_ai_flutter.exe',
-        backupDir: r'C:\Users\x\AppData\Local\Temp\FileNamerAI-rollback',
-      );
-      expect(bat.contains('robocopy "%FNAI_BACKUP%" "%FNAI_INSTDIR%" /MIR'),
+    test('mac rollback script restores the backup and relaunches', () {
+      expect(macRollbackHelperScript.contains(r'mv \"$BACKUP\" \"$TARGET\"'),
           isTrue);
-      expect(bat.contains('start "" "%FNAI_EXE%"'), isTrue);
-      expect(macRollbackHelperScript.contains(r'mv "$BACKUP" "$TARGET"'),
-          isTrue);
-      expect(macRollbackHelperScript.contains(r'\$'), isFalse);
+      expect(macRollbackHelperScript.contains(r'\\$'), isFalse);
       // Install helper keeps the backup for the guard.
       expect(macUpdateHelperScript.contains('kept until'), isTrue);
     });

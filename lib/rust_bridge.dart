@@ -227,28 +227,72 @@ class RustBridge {
     }
   }
 
-  /// Spawn a Windows update/rollback .bat helper with no
-  /// console window (Rust CREATE_NO_WINDOW), returning the
-  /// cmd pid. Dart's Process.start detached gives cmd no
-  /// console, so the .bat's console children (powershell,
-  /// timeout, robocopy) each opened a visible empty window
-  /// for the whole install. Throws on failure so the caller keeps
-  /// its existing fallback (manual installer / keep running).
-  static int spawnHiddenBat(String batPath) {
+  /// Spawn a GUI exe (the update helper temp copy) with no
+  /// console (Rust CREATE_NO_WINDOW|DETACHED_PROCESS),
+  /// returning its pid. No cmd, no batch file: nothing that
+  /// can show an empty console window. Throws on failure so
+  /// the caller keeps its existing fallback (manual installer
+  /// / keep running).
+  static int spawnHiddenExe(String program, List<String> args) {
     final lib = _open();
-    final fn = lib
-        .lookupFunction<_FnaStringNative, _FnaStringDart>(
-            'fna_spawn_hidden_bat');
-    final ptr = batPath.toNativeUtf8();
+    final fn = lib.lookupFunction<_FnaTwoStringNative, _FnaTwoStringDart>(
+        'fna_spawn_hidden_exe');
+    final p1 = program.toNativeUtf8();
+    final p2 = jsonEncode(args).toNativeUtf8();
     try {
-      final result = _decode(_readAndFree(lib, fn(ptr)));
+      final result = _decode(_readAndFree(lib, fn(p1, p2)));
       if (result['ok'] != true) {
         throw StateError(
             (result['error'] as String?) ?? 'helper spawn failed');
       }
       return (result['pid'] as num?)?.toInt() ?? 0;
     } finally {
-      malloc.free(ptr);
+      malloc.free(p1);
+      malloc.free(p2);
+    }
+  }
+
+  /// Run a console tool (reg/where/powershell/...) hidden,
+  /// capturing output. Windows Dart Process.run flashes a
+  /// console; this never does (Rust CREATE_NO_WINDOW).
+  /// Returns (pid, exitCode, stdout, stderr); throws on
+  /// spawn failure. Callers log pid + mode.
+  static (int, int, String, String) runHiddenSync(
+      String program, List<String> args) {
+    final lib = _open();
+    final fn = lib.lookupFunction<_FnaTwoStringNative, _FnaTwoStringDart>(
+        'fna_run_hidden');
+    final p1 = program.toNativeUtf8();
+    final p2 = jsonEncode(args).toNativeUtf8();
+    try {
+      final result = _decode(_readAndFree(lib, fn(p1, p2)));
+      if (result['ok'] != true) {
+        throw StateError(
+            (result['error'] as String?) ?? 'run hidden failed');
+      }
+      return (
+        (result['pid'] as num?)?.toInt() ?? 0,
+        (result['code'] as num?)?.toInt() ?? -1,
+        (result['stdout'] as String?) ?? '',
+        (result['stderr'] as String?) ?? '',
+      );
+    } finally {
+      malloc.free(p1);
+      malloc.free(p2);
+    }
+  }
+
+  /// The real Downloads folder (Windows Known Folder via the
+  /// Rust core, no `reg query` spawn; ~/Downloads elsewhere).
+  /// '' on any failure — caller falls back.
+  static String downloadsDir() {
+    try {
+      final lib = _open();
+      final fn = lib.lookupFunction<_FnaNoArgNative, _FnaNoArgDart>(
+          'fna_downloads_dir');
+      return _readAndFree(lib, fn());
+    } catch (_) {
+      return '';
     }
   }
 

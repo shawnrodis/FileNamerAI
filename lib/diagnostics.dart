@@ -132,37 +132,17 @@ String redactSensitive(String text, {Map<String, String>? env}) {
   return out;
 }
 
-/// The real Downloads folder. Windows: the Known Folder recorded
-/// under User Shell Folders (often redirected, e.g. D:\Downloads
-/// or OneDrive — USERPROFILE\Downloads can be the wrong place).
-/// Mac/Linux: ~/Downloads. Falls back to the temp folder only
-/// when no home is known. Never throws.
+/// Fallback Downloads folder (~/Downloads, else temp). The
+/// real Windows Known Folder is resolved by the Rust core
+/// (SHGetKnownFolderPath, no process spawn) — the old Dart
+/// `reg query` here flashed a console window on Windows, and
+/// Dart cannot spawn console tools hidden. Never throws.
 Directory resolveDownloadsDir() {
   try {
-    if (Platform.isWindows) {
-      try {
-        final r = Process.runSync('reg', [
-          'query',
-          r'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders',
-          '/v',
-          '{374DE290-123F-4565-9164-39C4925E467B}',
-        ]);
-        if (r.exitCode == 0) {
-          final m = RegExp(r'REG_(?:EXPAND_)?SZ\s+(.+)$', multiLine: true)
-              .firstMatch(r.stdout.toString());
-          var path = m?.group(1)?.trim() ?? '';
-          path = path.replaceAllMapped(RegExp(r'%([^%]+)%'), (mm) {
-            return Platform.environment[mm.group(1)] ?? mm.group(0)!;
-          });
-          if (path.isNotEmpty) return Directory(path);
-        }
-      } catch (_) {}
-    }
     final home =
         Platform.environment[Platform.isWindows ? 'USERPROFILE' : 'HOME'];
     if (home != null && home.isNotEmpty) {
-      return Directory(
-          '$home${Platform.pathSeparator}Downloads');
+      return Directory('$home${Platform.pathSeparator}Downloads');
     }
   } catch (_) {}
   return Directory.systemTemp;
@@ -255,6 +235,53 @@ File? writeCrashReport({
   } catch (_) {
     return null;
   }
+}
+
+/// Cap for Copy log: newest whole lines fitting in ~24,000
+/// characters (header included in the budget).
+const int copyLogMaxChars = 24000;
+
+/// Text for Copy log: a header naming when it was copied and
+/// how many of the log's lines it carries, then the NEWEST
+/// whole lines that fit in [copyLogMaxChars], sanitized
+/// (profile paths, UNC hosts, absolute paths, emails, IPs,
+/// token-shaped strings). Copying the whole ~1 MB log put the
+/// newest lines at the tail, where paste targets truncate, so
+/// pastes showed the oldest head instead. Pure.
+String buildCopyLogText(String logText, {DateTime? now}) {
+  final sanitized = redactForIssue(redactSensitive(logText));
+  var lines = sanitized.split('\n');
+  // A trailing newline is not an extra empty line.
+  while (lines.isNotEmpty && lines.last.isEmpty) {
+    lines = lines.sublist(0, lines.length - 1);
+  }
+  if (lines.isEmpty) return '';
+  final total = lines.length;
+  String header(int kept) =>
+      'File Namer AI diagnostics (copied '
+      '${(now ?? DateTime.now()).toIso8601String()}, '
+      'newest $kept of $total lines)';
+  // Budget for body lines: cap minus header and its newline.
+  // Header length varies only with the kept count's digits;
+  // reserve for the widest count so the cap always holds.
+  final budget = copyLogMaxChars - header(total).length - 1;
+  var start = total;
+  var chars = 0;
+  while (start > 0) {
+    final add = lines[start - 1].length + (start < total ? 1 : 0);
+    if (chars + add > budget) break;
+    start--;
+    chars += add;
+  }
+  if (start == total) {
+    // One enormous newest line: keep its tail (the newest
+    // characters) rather than copying nothing.
+    final tail = lines.last.length > budget
+        ? lines.last.substring(lines.last.length - budget)
+        : lines.last;
+    return '${header(1)}\n$tail';
+  }
+  return '${header(total - start)}\n${lines.sublist(start).join('\n')}';
 }
 
 class DiagnosticsLog {
@@ -368,7 +395,11 @@ class DiagnosticsLog {
     }
   }
 
-  /// Whole current log (buffer flushed first), for Copy log.
+  /// Newest ~24,000 characters for Copy log (see
+  /// [buildCopyLogText]). '' when there is nothing yet.
+  String copyText({DateTime? now}) => buildCopyLogText(readAll(), now: now);
+
+  /// Whole current log (buffer flushed first).
   /// Returns '' when there is nothing yet. Never throws.
   String readAll() {
     try {

@@ -390,40 +390,70 @@ fn no_window(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn no_window(_cmd: &mut Command) {}
 
-/// Spawn a Windows update/rollback .bat helper with NO console
-/// window, returning the cmd pid. Dart's Process.start with
-/// ProcessStartMode.detached is DETACHED_PROCESS: cmd gets
-/// NO console at all, so every console child the .bat runs
-/// (powershell Wait-Process, timeout, robocopy) allocates
-/// its own visible console — the stray empty window that
-/// sat on screen for the whole install. CREATE_NO_WINDOW
-/// gives cmd a hidden console its children inherit; it is the same
-/// spawn UtilityCloset/Picket use for their .bat/helper.
-/// The .bat itself is unchanged: it still waits for this app
-/// to exit, installs/rolls back, and relaunches. Dropping the
-/// Child handle does not kill it, so the helper outlives us.
-fn spawn_hidden_bat(bat_path: &str) -> Result<u32, String> {
-    if bat_path.trim().is_empty() {
-        return Err("empty .bat path".into());
+/// Spawn a GUI exe (the update helper temp copy) with no
+/// console: CREATE_NO_WINDOW | DETACHED_PROCESS, returning
+/// its pid. No cmd, no batch file — nothing that can show an
+/// empty console window. (The old .bat helper's cmd showed
+/// one on Windows 11 despite CREATE_NO_WINDOW, and its
+/// console children — powershell, timeout, robocopy — each
+/// allocated their own.) Dropping the Child handle does not
+/// kill it, so the helper outlives us.
+fn spawn_hidden_exe(program: &str, args: &[String]) -> Result<u32, String> {
+    if program.trim().is_empty() {
+        return Err("empty program path".into());
     }
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("cmd");
-        cmd.arg("/C")
-            .arg(bat_path)
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        no_window(&mut cmd);
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW | DETACHED_PROCESS
+        cmd.creation_flags(0x0800_0000 | 0x0000_0008);
         let child = cmd
             .spawn()
-            .map_err(|e| format!("could not spawn update helper: {e}"))?;
+            .map_err(|e| format!("could not spawn helper: {e}"))?;
         Ok(child.id())
     }
     #[cfg(not(windows))]
     {
-        Err("hidden .bat spawn is Windows-only".into())
+        let _ = args;
+        Err("hidden exe spawn is Windows-only".into())
     }
+}
+
+/// Run a console tool (reg/where/powershell/...) capturing
+/// output, CREATE_NO_WINDOW on Windows so Dart's Process.run
+/// console flash never happens. Returns (pid, code, stdout,
+/// stderr); the caller logs pid + mode.
+fn run_hidden(
+    program: &str,
+    args: &[String],
+) -> Result<(u32, i32, String, String), String> {
+    if program.trim().is_empty() {
+        return Err("empty program".into());
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    no_window(&mut cmd);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("could not run {program}: {e}"))?;
+    let pid = child.id();
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("could not run {program}: {e}"))?;
+    Ok((
+        pid,
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2366,15 +2396,52 @@ pub extern "C" fn fna_version() -> *mut c_char {
     string_to_ptr(format!("{}-rust", env!("CARGO_PKG_VERSION")))
 }
 
-/// JSON: {"ok": true, "pid": n, "mode": "create_no_window"} or
-/// {"ok": false, "error": "..."}. See spawn_hidden_bat.
+/// JSON: {"ok": true, "pid": n, "mode":
+/// "create_no_window|detached"} or {"ok": false, "error": ...}.
+/// Args arrive as a JSON array of strings. See spawn_hidden_exe.
 #[no_mangle]
-pub extern "C" fn fna_spawn_hidden_bat(bat_path: *const c_char) -> *mut c_char {
-    let path = cstr_to_string(bat_path);
-    ffi_guard("fna_spawn_hidden_bat", move || match spawn_hidden_bat(&path) {
-        Ok(pid) => serde_json::json!({"ok": true, "pid": pid, "mode": "create_no_window"}),
+pub extern "C" fn fna_spawn_hidden_exe(
+    program: *const c_char,
+    args_json: *const c_char,
+) -> *mut c_char {
+    let program = cstr_to_string(program);
+    let args: Vec<String> =
+        serde_json::from_str(&cstr_to_string(args_json)).unwrap_or_default();
+    ffi_guard("fna_spawn_hidden_exe", move || {
+        match spawn_hidden_exe(&program, &args) {
+            Ok(pid) => serde_json::json!({"ok": true, "pid": pid,
+                "mode": "create_no_window|detached"}),
+            Err(e) => serde_json::json!({"ok": false, "error": e}),
+        }
+    })
+}
+
+/// JSON: {"ok": true, "pid": n, "code": n, "stdout": ...,
+/// "stderr": ..., "mode": "create_no_window"} or
+/// {"ok": false, "error": ...}. See run_hidden.
+#[no_mangle]
+pub extern "C" fn fna_run_hidden(
+    program: *const c_char,
+    args_json: *const c_char,
+) -> *mut c_char {
+    let program = cstr_to_string(program);
+    let args: Vec<String> =
+        serde_json::from_str(&cstr_to_string(args_json)).unwrap_or_default();
+    ffi_guard("fna_run_hidden", move || match run_hidden(&program, &args) {
+        Ok((pid, code, stdout, stderr)) => serde_json::json!({
+            "ok": true, "pid": pid, "code": code,
+            "stdout": stdout, "stderr": stderr,
+            "mode": "create_no_window"}),
         Err(e) => serde_json::json!({"ok": false, "error": e}),
     })
+}
+
+/// The real Downloads folder (Windows Known Folder via
+/// SHGetKnownFolderPath — no `reg query` process, so no
+/// console flash; ~/Downloads elsewhere).
+#[no_mangle]
+pub extern "C" fn fna_downloads_dir() -> *mut c_char {
+    string_to_ptr(downloads_dir().to_string_lossy().into_owned())
 }
 
 #[no_mangle]
@@ -2550,37 +2617,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spawn_hidden_bat_rejects_empty_path() {
-        assert!(spawn_hidden_bat("").is_err());
-        assert!(spawn_hidden_bat("   ").is_err());
+    fn hidden_runners_reject_empty_program() {
+        assert!(spawn_hidden_exe("", &[]).is_err());
+        assert!(spawn_hidden_exe("   ", &[]).is_err());
+        assert!(run_hidden("", &[]).is_err());
     }
 
     #[cfg(windows)]
     #[test]
-    fn spawn_hidden_bat_runs_the_bat() {
-        let dir = std::env::temp_dir().join(format!(
-            "fna-hidden-bat-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let marker = dir.join("ran.txt");
-        let bat = dir.join("helper.bat");
-        std::fs::write(
-            &bat,
-            format!("@echo off\r\necho ok> \"{}\"\r\n", marker.display()),
+    fn hidden_runners_run_console_tools() {
+        let (pid, code, stdout, _) =
+            run_hidden("cmd", &["/C".into(), "echo ok".into()]).unwrap();
+        assert!(pid > 0);
+        assert_eq!(code, 0);
+        assert!(stdout.contains("ok"), "{stdout}");
+        let pid = spawn_hidden_exe(
+            "cmd",
+            &["/C".into(), "exit 0".into()],
         )
         .unwrap();
-        let pid = spawn_hidden_bat(&bat.to_string_lossy()).unwrap();
         assert!(pid > 0);
-        for _ in 0..100 {
-            if marker.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(marker.exists(), "hidden .bat helper never ran");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

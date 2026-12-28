@@ -252,34 +252,22 @@ rm -f "$DMG"
 exit 0
 ''';
 
-/// A Windows path is safe to embed (quoted) in the update .bat
-/// only when it contains no quote, percent (cmd would expand it as
-/// an environment variable), or newline. Unsafe paths fall back
-/// to launching the installer GUI manually.
-bool windowsPathSafeForBat(String path) =>
-    path.isNotEmpty &&
-    !path.contains('"') &&
-    !path.contains('%') &&
-    !path.contains('\n') &&
-    !path.contains('\r');
-
-/// The Windows update batch file: wait for this app process to
-/// exit (so the installer can replace the running exe), back up
-/// the current install folder, run the NSIS installer silently
-/// (/S) into the current install folder (/D= must be the last
-/// argument and is intentionally unquoted — NSIS takes the rest
-/// of the command line, spaces included), prove the new build
-/// landed (installer exit code, exe present, version.txt marker
-/// at the expected version and changed from the old marker when
-/// one existed), roll back to the backup when proof fails, and
-/// relaunch either way. The backup is kept after a proven
+/// Job handed to the Windows GUI update helper exe
+/// (fna_update_helper.exe, spawned from a temp copy so the
+/// installer can overwrite the install folder). A GUI-subsystem
+/// exe has no console at all, so no empty console window can
+/// appear — there is no batch-file update helper anymore, and
+/// paths travel as JSON, so spaces/%/quotes in them are fine.
+/// The helper waits for [pid] to exit, backs up [installDir],
+/// runs the NSIS installer silently (/S /D=[installDir]),
+/// proves the new build landed (installer exit code, exe
+/// present, version.txt at [expectedVersion] and changed from
+/// the old marker when one existed), promotes the pending
+/// marker only on proof, otherwise restores the backup, and
+/// relaunches either way. The backup is kept after a proven
 /// install until the new build's first launch succeeds
-/// (crash-on-first-launch guard in the app deletes it); the
-/// pending marker is promoted only on proof.
-///
-/// All paths must pass [windowsPathSafeForBat] first; the caller
-/// checks and falls back to the manual installer if not.
-String windowsUpdateBatScript({
+/// (crash-on-first-launch guard in the app deletes it).
+Map<String, dynamic> windowsUpdateHelperJob({
   required int pid,
   required String installerPath,
   required String installDir,
@@ -288,67 +276,37 @@ String windowsUpdateBatScript({
   required String installedMarker,
   required String backupDir,
   required String expectedVersion,
-}) {
-  return '@echo off\r\n'
-      'setlocal\r\n'
-      'set "FNAI_PID=$pid"\r\n'
-      'set "FNAI_INSTALLER=$installerPath"\r\n'
-      'set "FNAI_INSTDIR=$installDir"\r\n'
-      'set "FNAI_EXE=$exePath"\r\n'
-      'set "FNAI_PENDING=$pendingMarker"\r\n'
-      'set "FNAI_MARKER=$installedMarker"\r\n'
-      'set "FNAI_BACKUP=$backupDir"\r\n'
-      'set "FNAI_VERSION=$expectedVersion"\r\n'
-      'powershell -NoProfile -Command "try { Wait-Process -Id %FNAI_PID% -Timeout 60 -ErrorAction Stop } catch {}" >nul 2>&1\r\n'
-      'timeout /t 1 /nobreak >nul\r\n'
-      'set "FNAI_OLDMARK="\r\n'
-      'if exist "%FNAI_INSTDIR%\\version.txt" set /p FNAI_OLDMARK=<"%FNAI_INSTDIR%\\version.txt"\r\n'
-      'if exist "%FNAI_BACKUP%" rmdir /s /q "%FNAI_BACKUP%" >nul 2>&1\r\n'
-      'robocopy "%FNAI_INSTDIR%" "%FNAI_BACKUP%" /E /NFL /NDL /NJH /NJS /NP >nul 2>&1\r\n'
-      'start /wait "" "%FNAI_INSTALLER%" /S /D=%FNAI_INSTDIR%\r\n'
-      'set FNAI_RC=%ERRORLEVEL%\r\n'
-      'if not "%FNAI_RC%"=="0" goto failed\r\n'
-      'if not exist "%FNAI_EXE%" goto failed\r\n'
-      'set "FNAI_NEWMARK="\r\n'
-      'if exist "%FNAI_INSTDIR%\\version.txt" set /p FNAI_NEWMARK=<"%FNAI_INSTDIR%\\version.txt"\r\n'
-      'set "FNAI_NEWVER="\r\n'
-      'for /f "tokens=1" %%V in ("%FNAI_NEWMARK%") do set "FNAI_NEWVER=%%V"\r\n'
-      'if not "%FNAI_NEWVER%"=="%FNAI_VERSION%" goto failed\r\n'
-      'if not "%FNAI_OLDMARK%"=="" if "%FNAI_NEWMARK%"=="%FNAI_OLDMARK%" goto failed\r\n'
-      'move /Y "%FNAI_PENDING%" "%FNAI_MARKER%" >nul 2>&1\r\n'
-      'del "%FNAI_INSTALLER%" >nul 2>&1\r\n'
-      'goto relaunch\r\n'
-      ':failed\r\n'
-      'del "%FNAI_PENDING%" >nul 2>&1\r\n'
-      'if exist "%FNAI_BACKUP%\\filenamer_ai_flutter.exe" robocopy "%FNAI_BACKUP%" "%FNAI_INSTDIR%" /MIR /NFL /NDL /NJH /NJS /NP >nul 2>&1\r\n'
-      ':relaunch\r\n'
-      'start "" "%FNAI_EXE%"\r\n'
-      'del "%~f0"\r\n';
-}
+}) =>
+    {
+      'mode': 'update',
+      'pid': pid,
+      'installer': installerPath,
+      'install_dir': installDir,
+      'exe': exePath,
+      'pending_marker': pendingMarker,
+      'installed_marker': installedMarker,
+      'backup_dir': backupDir,
+      'expected_version': expectedVersion,
+    };
 
-/// Crash-on-first-launch rollback (Windows): the new build
-/// started, never proved itself, and was relaunched — restore
-/// the backed-up install folder over it and relaunch the old
-/// build. Spawned by the crashing build itself on its second
-/// start; waits for that process to exit first.
-String windowsRollbackBatScript({
+/// Crash-on-first-launch rollback job for the same GUI helper:
+/// restore the backed-up install folder over the crashed build
+/// and relaunch the old build. Spawned by the crashing build
+/// itself on its second start; the helper waits for that
+/// process to exit first.
+Map<String, dynamic> windowsRollbackHelperJob({
   required int pid,
   required String installDir,
   required String exePath,
   required String backupDir,
-}) {
-  return '@echo off\r\n'
-      'setlocal\r\n'
-      'set "FNAI_PID=$pid"\r\n'
-      'set "FNAI_INSTDIR=$installDir"\r\n'
-      'set "FNAI_EXE=$exePath"\r\n'
-      'set "FNAI_BACKUP=$backupDir"\r\n'
-      'powershell -NoProfile -Command "try { Wait-Process -Id %FNAI_PID% -Timeout 60 -ErrorAction Stop } catch {}" >nul 2>&1\r\n'
-      'timeout /t 1 /nobreak >nul\r\n'
-      'if exist "%FNAI_BACKUP%\\filenamer_ai_flutter.exe" robocopy "%FNAI_BACKUP%" "%FNAI_INSTDIR%" /MIR /NFL /NDL /NJH /NJS /NP >nul 2>&1\r\n'
-      'start "" "%FNAI_EXE%"\r\n'
-      'del "%~f0"\r\n';
-}
+}) =>
+    {
+      'mode': 'rollback',
+      'pid': pid,
+      'install_dir': installDir,
+      'exe': exePath,
+      'backup_dir': backupDir,
+    };
 
 /// Crash-on-first-launch rollback (macOS): swap the kept backup
 /// bundle back in and relaunch it. RAW string, argv paths only:
@@ -474,4 +432,32 @@ String changelogExcerpt(String notes) {
     return line;
   }
   return '';
+}
+
+/// Failed-update quarantine: how long a build that failed to
+/// land (or crashed on first launch) is blocked from
+/// auto-retry. Never permanent.
+const Duration updateQuarantineWindow = Duration(hours: 24);
+
+/// True when automatic install of [fingerprint] is quarantined:
+/// this exact fingerprint failed at least twice, the last
+/// failure was recorded ([failedAtMs] > 0) and is still inside
+/// [updateQuarantineWindow]. A new fingerprint is never blocked
+/// by an old one's failures, a legacy quarantine with no
+/// timestamp retries instead of blocking forever, an expired
+/// quarantine retries, and manual Check/Reinstall always
+/// installs. A proven install clears the record (caller).
+bool updateQuarantineBlocks({
+  required bool manual,
+  required String fingerprint,
+  required String failedFingerprint,
+  required int failedCount,
+  required int failedAtMs,
+  required int nowMs,
+}) {
+  if (manual || fingerprint.isEmpty) return false;
+  if (failedFingerprint != fingerprint || failedCount < 2) return false;
+  if (failedAtMs <= 0) return false; // legacy: no timestamp, retry
+  final ageMs = nowMs - failedAtMs;
+  return ageMs >= 0 && ageMs < updateQuarantineWindow.inMilliseconds;
 }

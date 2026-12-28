@@ -16,7 +16,7 @@ jobs:
           channel: stable
       - name: Test Rust core
         run: cargo test --manifest-path rust/Cargo.toml
-      - name: Build Rust core (filenamer_core.dll)
+      - name: Build Rust core (filenamer_core.dll + GUI update helper)
         run: cargo build --release --manifest-path rust/Cargo.toml
       - name: Generate Windows runner and use repo app code
         run: |
@@ -49,6 +49,9 @@ jobs:
       - name: Copy Rust core DLL into the Release folder
         run: |
           Copy-Item -Force rust/target/release/filenamer_core.dll app/build/windows/x64/runner/Release/
+          # GUI update/rollback helper (no console, replaces the
+          # batch-file helper); the app spawns a temp copy of it.
+          Copy-Item -Force rust/target/release/fna_update_helper.exe app/build/windows/x64/runner/Release/
           # Cache-busting icon file beside the exe: shortcuts and the
           # right-click menu point at this newly-named .ico instead of
           # the exe, so Windows does not keep showing the old cached
@@ -57,6 +60,7 @@ jobs:
           Copy-Item -Force assets/FileNamerAI3.ico app/build/windows/x64/runner/Release/FileNamerAI-v4.ico
           if (-not (Test-Path 'app/build/windows/x64/runner/Release/FileNamerAI-v4.ico')) { throw 'FileNamerAI-v4.ico missing from Release folder' }
           if (-not (Test-Path 'app/build/windows/x64/runner/Release/filenamer_core.dll')) { throw 'filenamer_core.dll missing — Rust core build failed, do not ship a pure-Dart build' }
+          if (-not (Test-Path 'app/build/windows/x64/runner/Release/fna_update_helper.exe')) { throw 'fna_update_helper.exe missing — update helper would fall back to the manual installer, do not ship' }
           Get-ChildItem app/build/windows/x64/runner/Release/
       - name: Zip the Release folder (exe alone will not run)
         run: |

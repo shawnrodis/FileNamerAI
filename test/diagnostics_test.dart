@@ -246,6 +246,54 @@ void main() {
     });
   });
 
+  group('buildCopyLogText', () {
+    final now = DateTime(2026, 12, 28, 11, 30);
+    test('header, newest whole lines, ~24000 cap', () {
+      final log = List.generate(
+              5000, (i) => 'line $i some diagnostics text here')
+          .join('\n');
+      final text = buildCopyLogText('$log\n', now: now);
+      expect(text.length, lessThanOrEqualTo(copyLogMaxChars));
+      expect(
+          text,
+          startsWith('File Namer AI diagnostics (copied '
+              '2026-12-28T11:30:00.000, newest '));
+      expect(text, contains('of 5000 lines)'));
+      expect(text, contains('line 4999'));
+      expect(text, isNot(contains('line 0 ')));
+      // Whole lines only: every body line is a full log line.
+      for (final line in text.split('\n').skip(1)) {
+        expect(line, matches(RegExp(r'^line \d+ some diagnostics text here$')));
+      }
+    });
+    test('short log copies whole, counted exactly', () {
+      final text = buildCopyLogText('one\ntwo\n', now: now);
+      expect(text, contains('newest 2 of 2 lines'));
+      expect(text.endsWith('one\ntwo'), isTrue);
+    });
+    test('sanitizes paths, emails, ips and tokens', () {
+      final text = buildCopyLogText(
+        r'open C:\Users\someone\doc.pdf failed' '\n'
+        'mail person@example.com from 192.168.1.20 '
+        'token ghp_abc123XYZ ollama 127.0.0.1:11434',
+        now: now,
+      );
+      for (final leaked in [
+        'someone', 'person@example.com', '192.168.1.20', 'ghp_abc123XYZ',
+      ]) {
+        expect(text, isNot(contains(leaked)), reason: leaked);
+      }
+      expect(text, contains('127.0.0.1'));
+    });
+    test('empty log copies nothing; one huge line keeps its tail', () {
+      expect(buildCopyLogText('', now: now), '');
+      expect(buildCopyLogText('\n\n', now: now), '');
+      final text = buildCopyLogText('x' * 100000, now: now);
+      expect(text.length, lessThanOrEqualTo(copyLogMaxChars));
+      expect(text, contains('newest 1 of 1 lines'));
+    });
+  });
+
   group('instrumentation helpers', () {
     test('shortFingerprint trims the digest', () {
       expect(
