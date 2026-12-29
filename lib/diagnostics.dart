@@ -577,6 +577,43 @@ String shortFingerprint(String fingerprint) {
   return 'fp=$short size=$size';
 }
 
+/// Defender-relevant classification of a Windows OS error
+/// code from a spawn/file failure: quarantined or blocked
+/// must be distinguishable from an ordinary failure.
+String classifyOsError(int? code) {
+  switch (code) {
+    case 2:
+    case 3:
+      return 'not-found (quarantine-suspected if the file was installed)';
+    case 5:
+      return 'access-denied (Defender/SmartScreen block suspected)';
+    case 32:
+    case 33:
+      return 'sharing-violation (file locked)';
+    case 225:
+      return 'virus-infected/blocked by antivirus';
+    case 226:
+      return 'virus-deleted (quarantined by antivirus)';
+    case 1223:
+      return 'uac-cancelled (elevation declined)';
+    default:
+      return 'other';
+  }
+}
+
+/// Classify any spawn/file error for the log.
+String classifySpawnError(Object e) {
+  try {
+    if (e is FileSystemException && e.osError != null) {
+      return classifyOsError(e.osError!.errorCode);
+    }
+    if (e is ProcessException) {
+      return classifyOsError(e.errorCode);
+    }
+  } catch (_) {}
+  return 'other';
+}
+
 /// Structured error code for log lines: runtime type plus the
 /// OS/HTTP code when the error carries one, so failures can
 /// be told apart without parsing message text.

@@ -1,12 +1,12 @@
-//! File Namer AI Windows update/rollback helper. Replaces the
-//! batch file: a GUI-subsystem exe has no console at all, so
-//! no empty console window can appear (the batch helper's cmd
-//! showed one on Windows 11 despite CREATE_NO_WINDOW, and its
-//! powershell/timeout/robocopy children each allocated their
-//! own). Spawned from a temp copy so the installer can
-//! overwrite the install folder. Job JSON path is argv[1];
-//! every step appends to the job's log file, which the app
-//! folds into its diagnostics log on next launch.
+//! File Namer AI Windows update/rollback helper: a named,
+//! versioned GUI-subsystem exe (icon + VERSIONINFO embedded,
+//! no console, no shell/script-host children) spawned from
+//! its %LOCALAPPDATA%\FileNamerAI\UpdateCache copy under its
+//! real name, so the installer can overwrite the install
+//! folder. Job JSON path is argv[1]; every step appends a
+//! sanitized line to the job's log file (bounded rotation),
+//! which the app folds into its diagnostics log on next
+//! launch. A panic writes to the same log before dying.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::io::Write;
@@ -26,7 +26,29 @@ struct Job {
     log: String,
 }
 
+/// Defender-relevant classification of a Windows error code.
+fn classify(code: i32) -> &'static str {
+    match code {
+        2 | 3 => "not-found (quarantine-suspected if the file was installed)",
+        5 => "access-denied (Defender/SmartScreen block suspected)",
+        32 | 33 => "sharing-violation (file locked)",
+        225 => "virus-infected/blocked by antivirus",
+        226 => "virus-deleted (quarantined by antivirus)",
+        1223 => "uac-cancelled (elevation declined)",
+        _ => "other",
+    }
+}
+
 fn log(job: &Job, msg: &str) {
+    // Bounded rotation: one 1 MiB backup, like the app log.
+    if std::fs::metadata(&job.log).map(|m| m.len()).unwrap_or(0)
+        > 1024 * 1024
+    {
+        let _ = std::fs::rename(
+            &job.log,
+            format!("{}.1", job.log),
+        );
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -169,7 +191,9 @@ fn relaunch(job: &Job) {
             "CREATE_NO_WINDOW|DETACHED_PROCESS(0x08000008)",
             "update-helper-relaunch",
         ),
-        Err(e) => log(job, &format!("relaunch failed: {e}")),
+        Err(e) => log(job, &format!(
+            "defender-relevant: relaunch failed: {e} [{}]",
+            classify(e.raw_os_error().unwrap_or(-1)))),
     }
 }
 
@@ -194,6 +218,25 @@ fn main() {
     let Ok(job) = serde_json::from_str::<Job>(&text) else {
         return;
     };
+    {
+        let log_path = job.log.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            let msg = info.payload().downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| info.payload()
+                    .downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".into());
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true).append(true).open(&log_path)
+            {
+                let _ = writeln!(f, "{} helper: panic: {msg} \
+                    (helper pid={})",
+                    chrono::Local::now()
+                        .format("%Y-%m-%dT%H:%M:%S%.3f"),
+                    std::process::id());
+            }
+        }));
+    }
     log(
         &job,
         &format!(
@@ -304,6 +347,11 @@ fn main() {
                     new_mark.trim()
                 ),
             );
+            if out.status.success() && !Path::new(&job.exe).exists() {
+                log(&job, "defender-relevant: installer finished \
+                          but the app exe is missing \
+                          (quarantine-suspected)");
+            }
             landed = out.status.success()
                 && Path::new(&job.exe).exists()
                 && Some(new_ver) == job.expected_version.as_deref()

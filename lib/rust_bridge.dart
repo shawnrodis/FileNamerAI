@@ -252,33 +252,23 @@ class RustBridge {
     }
   }
 
-  /// Run a console tool (reg/where/powershell/...) hidden,
-  /// capturing output. Windows Dart Process.run flashes a
-  /// console; this never does (Rust CREATE_NO_WINDOW).
-  /// Returns (pid, exitCode, stdout, stderr); throws on
-  /// spawn failure. Callers log pid + mode.
-  static (int, int, String, String) runHiddenSync(
-      String program, List<String> args) {
-    final lib = _open();
-    final fn = lib.lookupFunction<_FnaTwoStringNative, _FnaTwoStringDart>(
-        'fna_run_hidden');
-    final p1 = program.toNativeUtf8();
-    final p2 = jsonEncode(args).toNativeUtf8();
+  /// Open a URL in the default browser through the Rust
+  /// core's ShellExecuteW (no shell/rundll child). Windows
+  /// only; false elsewhere or on refusal.
+  static bool openUrl(String url) {
     try {
-      final result = _decode(_readAndFree(lib, fn(p1, p2)));
-      if (result['ok'] != true) {
-        throw StateError(
-            (result['error'] as String?) ?? 'run hidden failed');
+      final lib = _open();
+      final fn = lib.lookupFunction<_FnaStringNative,
+          _FnaStringDart>('fna_open_url');
+      final p1 = url.toNativeUtf8();
+      try {
+        final result = _decode(_readAndFree(lib, fn(p1)));
+        return result['ok'] == true;
+      } finally {
+        malloc.free(p1);
       }
-      return (
-        (result['pid'] as num?)?.toInt() ?? 0,
-        (result['code'] as num?)?.toInt() ?? -1,
-        (result['stdout'] as String?) ?? '',
-        (result['stderr'] as String?) ?? '',
-      );
-    } finally {
-      malloc.free(p1);
-      malloc.free(p2);
+    } catch (_) {
+      return false;
     }
   }
 

@@ -16,6 +16,15 @@ Name "${APP_NAME} ${APP_VERSION}"
 OutFile "FileNamerAI-Setup-v${APP_VERSION}.exe"
 InstallDir "$LOCALAPPDATA\FileNamerAI"
 RequestExecutionLevel user
+; VERSIONINFO for the installer itself: an unsigned,
+; versionless silent installer is a Defender heuristic.
+VIProductVersion "${APP_VERSION}.0"
+VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
+VIAddVersionKey "FileDescription" "File Namer AI setup"
+VIAddVersionKey "FileVersion" "${APP_VERSION}"
+VIAddVersionKey "LegalCopyright" "Copyright (c) Shawn Rodis"
+VIAddVersionKey "ProductName" "${APP_NAME}"
+VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 SetCompressor /SOLID lzma
 ShowInstDetails show
 

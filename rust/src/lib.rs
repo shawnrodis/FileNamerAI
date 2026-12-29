@@ -23,8 +23,8 @@ const DEFAULT_OLLAMA_URL: &str = "http://localhost:11434";
 const DEFAULT_MODEL: &str = "qwen2.5:3b";
 const DEFAULT_VISION_MODEL: &str = "moondream";
 const MAX_CONTENT_CHARS: usize = 4000;
-const MENU_KEY: &str = r"HKCU\Software\Classes\*\shell\FileNamerAI";
-const QUICK_MENU_KEY: &str = r"HKCU\Software\Classes\*\shell\FileNamerAIQuick";
+const MENU_KEY: &str = r"Software\Classes\*\shell\FileNamerAI";
+const QUICK_MENU_KEY: &str = r"Software\Classes\*\shell\FileNamerAIQuick";
 const OLLAMA_SETUP_URL: &str = "https://ollama.com/download/OllamaSetup.exe";
 
 const CRASH_APP_NAME: &str = "FileNamerAI";
@@ -382,14 +382,6 @@ fn ffi_guard(name: &str, f: impl FnOnce() -> serde_json::Value) -> *mut c_char {
     }
 }
 
-#[cfg(windows)]
-fn no_window(cmd: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    cmd.creation_flags(0x08000000);
-}
-#[cfg(not(windows))]
-fn no_window(_cmd: &mut Command) {}
-
 /// Sanitize spawn args for the log: URL query stripped,
 /// profile paths/UNC hosts redacted, each arg capped.
 fn sanitize_spawn_args(args: &[String]) -> String {
@@ -413,6 +405,48 @@ fn sanitize_spawn_args(args: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Defender-relevant classification of a Windows error code:
+/// a quarantined/blocked file must be distinguishable in the
+/// log from an ordinary failure.
+pub fn classify_os_error(code: i32) -> &'static str {
+    match code {
+        2 | 3 => "not-found (quarantine-suspected if the file was installed)",
+        5 => "access-denied (Defender/SmartScreen block suspected)",
+        32 | 33 => "sharing-violation (file locked)",
+        225 => "virus-infected/blocked by antivirus",
+        226 => "virus-deleted (quarantined by antivirus)",
+        1223 => "uac-cancelled (elevation declined)",
+        _ => "other",
+    }
+}
+
+/// Append one line to the diagnostics log (same file Dart
+/// writes, registered via set_crash_context). Best effort.
+fn diag_log(msg: &str) {
+    let log_file = match CRASH_CONTEXT.lock() {
+        Ok(slot) => match slot.as_ref() {
+            Some((_, l)) => l.clone(),
+            None => fallback_log_path(),
+        },
+        Err(_) => fallback_log_path(),
+    };
+    if let Some(parent) = log_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut log) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_file)
+    {
+        let _ = writeln!(
+            log,
+            "{} {}",
+            chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f"),
+            msg
+        );
+    }
 }
 
 /// Spawn instrumentation: EVERY process the Rust core starts
@@ -476,14 +510,11 @@ fn spawn_exit_log(pid: u32, exe: &str, code: i32, ms: u128, context: &str) {
     }
 }
 
-/// Spawn a GUI exe (the update helper temp copy) with no
-/// console: CREATE_NO_WINDOW | DETACHED_PROCESS, returning
-/// its pid. No cmd, no batch file — nothing that can show an
-/// empty console window. (The old .bat helper's cmd showed
-/// one on Windows 11 despite CREATE_NO_WINDOW, and its
-/// console children — powershell, timeout, robocopy — each
-/// allocated their own.) Dropping the Child handle does not
-/// kill it, so the helper outlives us.
+/// Spawn a GUI exe (the update helper, from the LocalAppData
+/// update cache under its real name) with no console:
+/// CREATE_NO_WINDOW | DETACHED_PROCESS, returning its pid.
+/// No shell, no batch file, no script host. Dropping the
+/// Child handle does not kill it, so the helper outlives us.
 fn spawn_hidden_exe(program: &str, args: &[String]) -> Result<u32, String> {
     if program.trim().is_empty() {
         return Err("empty program path".into());
@@ -498,9 +529,14 @@ fn spawn_hidden_exe(program: &str, args: &[String]) -> Result<u32, String> {
         use std::os::windows::process::CommandExt;
         // CREATE_NO_WINDOW | DETACHED_PROCESS
         cmd.creation_flags(0x0800_0000 | 0x0000_0008);
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("could not spawn helper: {e}"))?;
+        let child = cmd.spawn().map_err(|e| {
+            diag_log(&format!(
+                "defender-relevant: helper spawn failed: {e} [{}]",
+                classify_os_error(e.raw_os_error().unwrap_or(-1))));
+            format!("could not spawn helper: {e} [{}]",
+                    classify_os_error(
+                        e.raw_os_error().unwrap_or(-1)))
+        })?;
         spawn_log(
             child.id(),
             program,
@@ -515,65 +551,6 @@ fn spawn_hidden_exe(program: &str, args: &[String]) -> Result<u32, String> {
         let _ = args;
         Err("hidden exe spawn is Windows-only".into())
     }
-}
-
-/// Run a console tool (reg/where/powershell/...) capturing
-/// output, CREATE_NO_WINDOW on Windows so Dart's Process.run
-/// console flash never happens. Returns (pid, code, stdout,
-/// stderr); the caller logs pid + mode.
-fn run_hidden(
-    program: &str,
-    args: &[String],
-) -> Result<(u32, i32, String, String), String> {
-    run_hidden_ctx(program, args, "rust-run-hidden")
-}
-
-fn run_hidden_ctx(
-    program: &str,
-    args: &[String],
-    context: &str,
-) -> Result<(u32, i32, String, String), String> {
-    if program.trim().is_empty() {
-        return Err("empty program".into());
-    }
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    no_window(&mut cmd);
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("could not run {program}: {e}"))?;
-    let pid = child.id();
-    spawn_log(
-        pid,
-        program,
-        args,
-        if cfg!(windows) {
-            "CREATE_NO_WINDOW(0x08000000)"
-        } else {
-            "n/a"
-        },
-        context,
-    );
-    let started = std::time::Instant::now();
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("could not run {program}: {e}"))?;
-    spawn_exit_log(
-        pid,
-        program,
-        out.status.code().unwrap_or(-1),
-        started.elapsed().as_millis(),
-        context,
-    );
-    Ok((
-        pid,
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    ))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1513,6 +1490,23 @@ pub fn pull_model_sync(url: &str, model: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// %LOCALAPPDATA%\FileNamerAI\UpdateCache on Windows (the
+/// Dart side uses the same folder for the update installer
+/// and helper); temp elsewhere.
+pub fn update_cache_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.is_empty() {
+                return PathBuf::from(local)
+                    .join("FileNamerAI")
+                    .join("UpdateCache");
+            }
+        }
+    }
+    std::env::temp_dir().join("FileNamerAI-UpdateCache")
+}
+
 pub fn download_ollama_installer_sync() -> Result<PathBuf, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(3600))
@@ -1526,7 +1520,13 @@ pub fn download_ollama_installer_sync() -> Result<PathBuf, String> {
     if !resp.status().is_success() {
         return Err(format!("Download failed (HTTP {}).", resp.status()));
     }
-    let dest = std::env::temp_dir().join("OllamaSetup.exe");
+    // Real name in the LocalAppData update cache, never a
+    // temp-folder exe spawn (Defender heuristic).
+    let cache = update_cache_dir();
+    let _ = std::fs::create_dir_all(&cache);
+    let dest = cache.join("OllamaSetup.exe");
+    diag_log("update cache: Ollama installer staged as \
+              UpdateCache/OllamaSetup.exe");
     let mut file = std::fs::File::create(&dest)
         .map_err(|_| "Couldn't write the installer file.".to_string())?;
     let mut buf = [0u8; 8192];
@@ -1863,20 +1863,138 @@ fn ask_ollama(cfg: &Config, path: &Path, content: &str, attempt: u32) -> Result<
 // context menu registration (HKCU, no admin needed)
 // ---------------------------------------------------------------------------
 
-fn run_reg(args: &[&str]) -> Result<String, String> {
-    // Through the hidden runner: CREATE_NO_WINDOW + spawn log
-    // (pid/exe/args/flags/context), never a console flash.
-    let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-    let (_, code, stdout, stderr) =
-        run_hidden_ctx("reg", &owned, "explorer-menu-reg")
-            .map_err(|e| format!("Couldn't run reg: {e}"))?;
-    if code == 0 {
-        Ok(stdout)
-    } else {
-        Err(stderr.trim().to_string())
+/// HKCU registry access through advapi32 directly. No
+/// reg.exe child: spawning reg.exe to write shell verbs (or
+/// Run keys — this app registers no autostart) is a classic
+/// Defender trojan heuristic, and the old code ran it on
+/// every launch to enforce the menu values.
+#[cfg(windows)]
+mod registry {
+    const HKCU: *mut std::ffi::c_void =
+        0x8000_0001usize as *mut std::ffi::c_void;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegCreateKeyExW(
+            key: *mut std::ffi::c_void, sub: *const u16,
+            reserved: u32, class: *const u16, options: u32,
+            sam: u32, sa: *mut std::ffi::c_void,
+            result: *mut *mut std::ffi::c_void,
+            disposition: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            key: *mut std::ffi::c_void, name: *const u16,
+            reserved: u32, ty: u32, data: *const u8, len: u32,
+        ) -> i32;
+        fn RegGetValueW(
+            key: *mut std::ffi::c_void, sub: *const u16,
+            value: *const u16, flags: u32, ty: *mut u32,
+            data: *mut std::ffi::c_void, len: *mut u32,
+        ) -> i32;
+        fn RegDeleteTreeW(
+            key: *mut std::ffi::c_void, sub: *const u16,
+        ) -> i32;
+        fn RegCloseKey(key: *mut std::ffi::c_void) -> i32;
+    }
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    /// Set a string value; `name` None = the key's default.
+    pub fn set(key: &str, name: Option<&str>, data: &str)
+        -> Result<(), String>
+    {
+        unsafe {
+            let sub = wide(key);
+            let mut handle: *mut std::ffi::c_void =
+                std::ptr::null_mut();
+            // KEY_SET_VALUE
+            let rc = RegCreateKeyExW(
+                HKCU, sub.as_ptr(), 0, std::ptr::null(), 0,
+                0x0002, std::ptr::null_mut(), &mut handle,
+                std::ptr::null_mut());
+            if rc != 0 {
+                return Err(format!(
+                    "registry create {key} failed ({rc}: {})",
+                    super::classify_os_error(rc)));
+            }
+            let name_w = wide(name.unwrap_or(""));
+            let data_w = wide(data);
+            let rc = RegSetValueExW(
+                handle, name_w.as_ptr(), 0, 1,
+                data_w.as_ptr() as *const u8,
+                (data_w.len() * 2) as u32);
+            RegCloseKey(handle);
+            if rc != 0 {
+                return Err(format!(
+                    "registry set {key} failed ({rc}: {})",
+                    super::classify_os_error(rc)));
+            }
+            Ok(())
+        }
+    }
+    pub fn get(key: &str, name: Option<&str>) -> Option<String> {
+        unsafe {
+            let sub = wide(key);
+            let val = wide(name.unwrap_or(""));
+            // RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND
+            let flags = 0x0002 | 0x0004 | 0x1000_0000;
+            let mut len: u32 = 0;
+            if RegGetValueW(HKCU, sub.as_ptr(), val.as_ptr(),
+                            flags, std::ptr::null_mut(),
+                            std::ptr::null_mut(), &mut len) != 0
+                || len == 0
+            {
+                return None;
+            }
+            let mut buf = vec![0u16; (len as usize) / 2 + 1];
+            let mut len2 = (buf.len() * 2) as u32;
+            if RegGetValueW(HKCU, sub.as_ptr(), val.as_ptr(),
+                            flags, std::ptr::null_mut(),
+                            buf.as_mut_ptr()
+                                as *mut std::ffi::c_void,
+                            &mut len2) != 0
+            {
+                return None;
+            }
+            let text = String::from_utf16_lossy(&buf);
+            let text = text.trim_end_matches('\0').to_string();
+            if text.is_empty() { None } else { Some(text) }
+        }
+    }
+    pub fn exists(key: &str) -> bool {
+        get(key, None).is_some()
+            || get(key, Some("MultiSelectModel")).is_some()
+    }
+    pub fn delete_tree(key: &str) -> Result<(), String> {
+        unsafe {
+            let sub = wide(key);
+            let rc = RegDeleteTreeW(HKCU, sub.as_ptr());
+            if rc == 0 || rc == 2 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "registry delete {key} failed ({rc}: {})",
+                    super::classify_os_error(rc)))
+            }
+        }
     }
 }
-
+#[cfg(not(windows))]
+mod registry {
+    pub fn set(_k: &str, _n: Option<&str>, _d: &str)
+        -> Result<(), String>
+    {
+        Err("Explorer menu is Windows-only".into())
+    }
+    pub fn get(_k: &str, _n: Option<&str>) -> Option<String> {
+        None
+    }
+    pub fn exists(_k: &str) -> bool {
+        false
+    }
+    pub fn delete_tree(_k: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
 
 /// Icon for the right-click menu: the FileNamerAI-v4.ico installed
 /// beside the exe (backgroundless Windows icon, 2026-12-21 patch),
@@ -1895,12 +2013,14 @@ fn menu_icon_path(exe_s: &str) -> String {
 }
 
 fn install_verb(key: &str, label: &str, exe_s: &str, extra_arg: &str) -> Result<(), String> {
-    run_reg(&["add", key, "/ve", "/d", label, "/f"])?;
-    run_reg(&["add", key, "/v", "Icon", "/d", &menu_icon_path(exe_s), "/f"])?;
-    run_reg(&["add", key, "/v", "MultiSelectModel", "/d", "Player", "/f"])?;
-    let cmd_key = format!("{key}\\command");
+    registry::set(key, None, label)?;
+    registry::set(key, Some("Icon"), &menu_icon_path(exe_s))?;
+    registry::set(key, Some("MultiSelectModel"), "Player")?;
     let cmd = format!("\"{exe_s}\" {extra_arg}\"%1\"");
-    run_reg(&["add", &cmd_key, "/ve", "/d", &cmd, "/f"])?;
+    registry::set(&format!("{key}\\command"), None, &cmd)?;
+    diag_log(&format!(
+        "persistence: Explorer verb registered ({})",
+        key.rsplit('\\').next().unwrap_or(key)));
     Ok(())
 }
 
@@ -1911,7 +2031,7 @@ fn install_both_verbs(exe_s: &str) -> Result<(), String> {
 }
 
 fn menu_installed() -> bool {
-    run_reg(&["query", MENU_KEY]).is_ok()
+    registry::exists(MENU_KEY)
 }
 
 fn install_menu() -> Result<(), String> {
@@ -1920,50 +2040,63 @@ fn install_menu() -> Result<(), String> {
 }
 
 /// Existing installs predate multi-select support (v1.3.0 even set the
-/// wrong model). Enforce Player on every launch — idempotent and cheap.
+/// wrong model). Enforce Player on every launch — but only write
+/// when a value actually differs, and log the state change.
+/// (The old version rewrote the keys through reg.exe on every
+/// launch; that pattern is exactly what Defender flags.)
 fn ensure_multiselect() {
     if !menu_installed() {
         return;
     }
-    let _ = run_reg(&[
-        "add", MENU_KEY, "/v", "MultiSelectModel", "/d", "Player", "/f",
-    ]);
-    // Point both verbs at the new icon file (2026-12-21 icon patch)
-    // so existing installs drop the shell-cached old icon.
+    let mut changed: Vec<&str> = Vec::new();
+    if registry::get(MENU_KEY, Some("MultiSelectModel"))
+        .as_deref() != Some("Player")
+        && registry::set(MENU_KEY, Some("MultiSelectModel"),
+                         "Player").is_ok()
+    {
+        changed.push("MultiSelectModel");
+    }
     if let Ok(exe) = std::env::current_exe() {
         let icon = menu_icon_path(&exe.to_string_lossy());
-        let _ = run_reg(&["add", MENU_KEY, "/v", "Icon", "/d", &icon, "/f"]);
-        if run_reg(&["query", QUICK_MENU_KEY]).is_ok() {
-            let _ = run_reg(&["add", QUICK_MENU_KEY, "/v", "Icon", "/d", &icon, "/f"]);
+        for key in [MENU_KEY, QUICK_MENU_KEY] {
+            if registry::exists(key)
+                && registry::get(key, Some("Icon")).as_deref()
+                    != Some(icon.as_str())
+                && registry::set(key, Some("Icon"), &icon).is_ok()
+            {
+                changed.push("Icon");
+            }
         }
-    }
-    // Existing installs predate Quick rename: add its verb too.
-    if run_reg(&["query", QUICK_MENU_KEY]).is_err() {
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = install_verb(
+        if !registry::exists(QUICK_MENU_KEY)
+            && install_verb(
                 QUICK_MENU_KEY,
                 "Quick rename with File Namer AI",
                 &exe.to_string_lossy(),
                 "--quick-rename ",
-            );
+            ).is_ok()
+        {
+            changed.push("QuickVerb");
         }
+    }
+    if changed.is_empty() {
+        diag_log("persistence: Explorer menu present, values \
+                  already correct (no registry writes)");
+    } else {
+        diag_log(&format!(
+            "persistence: Explorer menu repaired ({})",
+            changed.join(",")));
     }
 }
 
 /// Current MultiSelectModel value, for the Settings diagnostic line.
 fn multiselect_model() -> Option<String> {
-    run_reg(&["query", MENU_KEY, "/v", "MultiSelectModel"])
-        .ok()
-        .and_then(|out| {
-            out.lines()
-                .find(|l| l.contains("MultiSelectModel"))
-                .and_then(|l| l.split_whitespace().last().map(|s| s.to_string()))
-        })
+    registry::get(MENU_KEY, Some("MultiSelectModel"))
 }
 
 fn uninstall_menu() -> Result<(), String> {
-    run_reg(&["delete", MENU_KEY, "/f"])?;
-    let _ = run_reg(&["delete", QUICK_MENU_KEY, "/f"]);
+    registry::delete_tree(MENU_KEY)?;
+    let _ = registry::delete_tree(QUICK_MENU_KEY);
+    diag_log("persistence: Explorer verbs removed");
     Ok(())
 }
 
@@ -2536,23 +2669,51 @@ pub extern "C" fn fna_spawn_hidden_exe(
     })
 }
 
-/// JSON: {"ok": true, "pid": n, "code": n, "stdout": ...,
-/// "stderr": ..., "mode": "create_no_window"} or
-/// {"ok": false, "error": ...}. See run_hidden.
+/// Open a URL in the default browser through ShellExecuteW
+/// (no rundll host, no shell child). JSON {"ok": bool}.
 #[no_mangle]
-pub extern "C" fn fna_run_hidden(
-    program: *const c_char,
-    args_json: *const c_char,
-) -> *mut c_char {
-    let program = cstr_to_string(program);
-    let args: Vec<String> =
-        serde_json::from_str(&cstr_to_string(args_json)).unwrap_or_default();
-    ffi_guard("fna_run_hidden", move || match run_hidden(&program, &args) {
-        Ok((pid, code, stdout, stderr)) => serde_json::json!({
-            "ok": true, "pid": pid, "code": code,
-            "stdout": stdout, "stderr": stderr,
-            "mode": "create_no_window"}),
-        Err(e) => serde_json::json!({"ok": false, "error": e}),
+pub extern "C" fn fna_open_url(url: *const c_char) -> *mut c_char {
+    let url = cstr_to_string(url);
+    ffi_guard("fna_open_url", move || {
+        #[cfg(windows)]
+        {
+            #[link(name = "shell32")]
+            extern "system" {
+                fn ShellExecuteW(
+                    hwnd: *mut std::ffi::c_void,
+                    verb: *const u16,
+                    file: *const u16,
+                    params: *const u16,
+                    dir: *const u16,
+                    show: i32,
+                ) -> isize;
+            }
+            let wide = |s: &str| -> Vec<u16> {
+                s.encode_utf16().chain(std::iter::once(0)).collect()
+            };
+            let verb = wide("open");
+            let file = wide(&url);
+            let rc = unsafe {
+                ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(),
+                              file.as_ptr(), std::ptr::null(),
+                              std::ptr::null(), 1)
+            };
+            if rc > 32 {
+                return serde_json::json!({"ok": true});
+            }
+            diag_log(&format!(
+                "defender-relevant: browser open refused \
+                 ({rc}: {})",
+                classify_os_error(rc as i32)));
+            return serde_json::json!({"ok": false, "error":
+                format!("ShellExecute failed ({rc})")});
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = url;
+            serde_json::json!({"ok": false,
+                "error": "open-url is Windows-only"})
+        }
     })
 }
 
@@ -2737,26 +2898,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hidden_runners_reject_empty_program() {
+    fn hidden_runner_rejects_empty_program() {
         assert!(spawn_hidden_exe("", &[]).is_err());
         assert!(spawn_hidden_exe("   ", &[]).is_err());
-        assert!(run_hidden("", &[]).is_err());
     }
 
-    #[cfg(windows)]
     #[test]
-    fn hidden_runners_run_console_tools() {
-        let (pid, code, stdout, _) =
-            run_hidden("cmd", &["/C".into(), "echo ok".into()]).unwrap();
-        assert!(pid > 0);
-        assert_eq!(code, 0);
-        assert!(stdout.contains("ok"), "{stdout}");
-        let pid = spawn_hidden_exe(
-            "cmd",
-            &["/C".into(), "exit 0".into()],
-        )
-        .unwrap();
-        assert!(pid > 0);
+    fn defender_error_classification() {
+        assert!(classify_os_error(226).contains("quarantined"));
+        assert!(classify_os_error(1223).contains("uac-cancelled"));
+        assert!(classify_os_error(5).contains("block suspected"));
+        assert!(update_cache_dir().ends_with("UpdateCache")
+            || update_cache_dir().ends_with("FileNamerAI-UpdateCache"));
+    }
+
+    #[test]
+    fn no_defender_heuristic_children() {
+        // 2026-12-28 hardening: registry and browser opens go
+        // through Win32 APIs; no script-host/reg/cmd children
+        // in the core, helper, Dart, or installer.
+        for src in [include_str!("lib.rs"),
+                    include_str!("bin/fna_update_helper.rs"),
+                    include_str!("../../lib/main.dart"),
+                    include_str!("../../lib/rust_bridge.dart"),
+                    include_str!("../../installer/installer.nsi")] {
+            for bad in [concat!("Execution", "Policy"),
+                        concat!("power", "shell"),
+                        concat!("rundll", "32"),
+                        concat!("run_", "reg")] {
+                assert!(!src.to_lowercase().contains(
+                    &bad.to_lowercase()),
+                    "Defender-heuristic child found: {bad}");
+            }
+        }
     }
 
     #[test]

@@ -32,6 +32,22 @@ jobs:
           if (Test-Path $mainCpp) {
             (Get-Content $mainCpp -Raw) -replace 'filenamer_ai_flutter', 'File Namer AI' | Set-Content $mainCpp
           }
+          # VERSIONINFO identity: flutter create ships
+          # CompanyName com.example / ProductName
+          # filenamer_ai_flutter, which reads as an anonymous
+          # unsigned binary to Defender (and sets the
+          # app-support folder; the app migrates settings/log
+          # from the old com.example folder on first launch).
+          $rc = 'app/windows/runner/Runner.rc'
+          if (-not (Test-Path $rc)) { throw 'Runner.rc missing' }
+          $text = Get-Content $rc -Raw
+          $text = $text -replace 'VALUE "CompanyName", "[^"]*"', 'VALUE "CompanyName", "Shawn Rodis"'
+          $text = $text -replace 'VALUE "FileDescription", "[^"]*"', 'VALUE "FileDescription", "File Namer AI - rename files by date and content"'
+          $text = $text -replace 'VALUE "LegalCopyright", "[^"]*"', 'VALUE "LegalCopyright", "Copyright (c) Shawn Rodis"'
+          $text = $text -replace 'VALUE "ProductName", "[^"]*"', 'VALUE "ProductName", "File Namer AI"'
+          $text = $text -replace 'VALUE "InternalName", "[^"]*"', 'VALUE "InternalName", "FileNamerAI"'
+          Set-Content $rc $text
+          if ((Get-Content $rc -Raw) -match 'com\.example') { throw 'Runner.rc still carries com.example' }
       - name: Run unit tests
         run: |
           Copy-Item -Force test/updater_test.dart app/test/updater_test.dart
@@ -62,6 +78,17 @@ jobs:
           if (-not (Test-Path 'app/build/windows/x64/runner/Release/filenamer_core.dll')) { throw 'filenamer_core.dll missing — Rust core build failed, do not ship a pure-Dart build' }
           if (-not (Test-Path 'app/build/windows/x64/runner/Release/fna_update_helper.exe')) { throw 'fna_update_helper.exe missing — update helper would fall back to the manual installer, do not ship' }
           Get-ChildItem app/build/windows/x64/runner/Release/
+      - name: Verify VERSIONINFO in exe, core DLL, and helper
+        run: |
+          foreach ($f in @("app/build/windows/x64/runner/Release/filenamer_ai_flutter.exe",
+                           "app/build/windows/x64/runner/Release/filenamer_core.dll",
+                           "app/build/windows/x64/runner/Release/fna_update_helper.exe")) {
+            $info = (Get-Item $f).VersionInfo
+            if ($info.CompanyName -ne "Shawn Rodis") { throw "$f CompanyName '$($info.CompanyName)'" }
+            if ($info.ProductName -ne "File Namer AI") { throw "$f ProductName '$($info.ProductName)'" }
+            if (-not $info.FileVersion.StartsWith("1.4.13")) { throw "$f FileVersion '$($info.FileVersion)'" }
+            Write-Host "$f VERSIONINFO ok: $($info.CompanyName) / $($info.ProductName) / $($info.FileVersion)"
+          }
       - name: Zip the Release folder (exe alone will not run)
         run: |
           Compress-Archive -Path app/build/windows/x64/runner/Release/* -DestinationPath FileNamerAI-Windows.zip
@@ -72,6 +99,10 @@ jobs:
           Copy-Item -Recurse -Force app/build/windows/x64/runner/Release installer/staging
           cd installer
           makensis installer.nsi
+          $info = (Get-Item FileNamerAI-Setup-v1.4.13.exe).VersionInfo
+          if ($info.CompanyName -ne "Shawn Rodis") { throw "installer CompanyName '$($info.CompanyName)'" }
+          if (-not $info.FileVersion.StartsWith("1.4.13")) { throw "installer FileVersion '$($info.FileVersion)'" }
+          Write-Host "installer VERSIONINFO ok: $($info.CompanyName) / $($info.FileVersion)"
       - uses: actions/upload-artifact@v4
         with:
           name: file-namer-ai-windows

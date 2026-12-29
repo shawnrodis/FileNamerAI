@@ -74,6 +74,27 @@ file data.
 
 ## Updates
 
+Patched 2026-12-28 (Defender hardening, same v1.4.13,
+rebuilt in place): the app, Rust core, update helper, and
+installer now carry proper version info (company, product,
+file version) instead of the Flutter template's anonymous
+identity. The right-click menu is registered through
+Windows APIs directly — no reg.exe child, and no registry
+writes at all on launch when the values are already
+correct. The update installer, helper copy, job, helper
+logs, and rollback backup live in the LocalAppData update
+cache under their real names instead of the temp folder
+(the helper no longer runs as a pid-named temp exe), and
+browser opens go through ShellExecute. Settings, update
+state, and the diagnostics log migrate automatically from
+the old app-support folder on first launch. The log gained
+a startup state line (installed update fingerprint,
+autostart — there is none — Explorer-menu persistence, and
+whether the exe, helper, and shortcuts are present, so a
+quarantined file shows up in the log), update-cache names,
+and Defender-relevant error classification (quarantined,
+blocked, declined). No naming or update behaviour changed.
+
 Patched 2026-12-28: diagnostics and update-check hardening.
 The log now carries arch/pid/hidden at startup (quick rename
 included, with a session-end line), update check start/result

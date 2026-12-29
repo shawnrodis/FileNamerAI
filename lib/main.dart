@@ -199,6 +199,7 @@ Future<Directory> _supportDir() {
     try {
       final dir = await getApplicationSupportDirectory();
       await dir.create(recursive: true);
+      await _migrateSupportDir(dir);
       return dir;
     } catch (_) {
       _supportDirFuture = null; // retry next call, don't cache failure
@@ -206,6 +207,74 @@ Future<Directory> _supportDir() {
     }
   }();
 }
+
+/// Where the update installer, helper copy, job, helper
+/// logs, and rollback backup live on Windows:
+/// %LOCALAPPDATA%\FileNamerAI\UpdateCache, always under
+/// real names. Never %TEMP% and never a pid/hash-named exe:
+/// Defender heuristics flag executables spawned from temp
+/// under generated names. macOS keeps the temp staging the
+/// bundle swap already uses.
+Directory updateCacheDir() {
+  if (Platform.isWindows) {
+    final local = Platform.environment['LOCALAPPDATA'] ?? '';
+    if (local.isNotEmpty) {
+      return Directory(
+          p.join(local, 'FileNamerAI', 'UpdateCache'));
+    }
+  }
+  return Directory(
+      p.join(Directory.systemTemp.path, 'FileNamerAI-UpdateCache'));
+}
+
+String _cacheLabel(String path) =>
+    'UpdateCache/${p.basename(path)}';
+
+/// One-time migration when the Windows VERSIONINFO identity
+/// (CompanyName/ProductName) moved the app-support folder
+/// out of the old com.example location: copy settings,
+/// update state, and the diagnostics log across if the new
+/// folder has none yet. The Companion log bundle scans
+/// Roaming for the log name either way; this keeps the
+/// user's settings and history continuous.
+Future<void> _migrateSupportDir(Directory dir) async {
+  if (!Platform.isWindows) return;
+  try {
+    final appdata = Platform.environment['APPDATA'] ?? '';
+    if (appdata.isEmpty) return;
+    const names = [
+      'filenamer_ai_flutter_settings.json',
+      'filenamer_diagnostics.log',
+      'filenamer_update_state.json',
+      'filenamer_update_pending.json',
+      'filenamer_update_pending.txt',
+      'filenamer_update_installed.txt',
+    ];
+    for (final oldName in [
+      'filenamer_ai_flutter',
+      'filenamer_flutter'
+    ]) {
+      final old = Directory(
+          p.join(appdata, 'com.example', oldName));
+      if (old.path == dir.path || !await old.exists()) continue;
+      var copied = 0;
+      for (final name in names) {
+        final src = File(p.join(old.path, name));
+        final dst = File(p.join(dir.path, name));
+        if (await src.exists() && !await dst.exists()) {
+          await src.copy(dst.path);
+          copied++;
+        }
+      }
+      if (copied > 0) {
+        _supportMigratedFrom = oldName;
+        return;
+      }
+    }
+  } catch (_) {}
+}
+
+String _supportMigratedFrom = '';
 
 Future<File> _settingsFile() async => File(
     p.join((await _supportDir()).path, 'filenamer_ai_flutter_settings.json'));
@@ -1478,6 +1547,50 @@ class _HomePageState extends State<HomePage>
       // failed — may roll back and exit), then the on-opening
       // check; periodic checks follow while open.
       _updateState = await loadUpdateState();
+      // Startup state: update fingerprint/patch status,
+      // persistence, and Defender-relevant presence checks,
+      // so a quarantined exe/helper/shortcut is visible in
+      // the log instead of failing silently later. This app
+      // registers no autostart (no Run key, no Startup
+      // shortcut); the Explorer verb is its only persistence.
+      try {
+        final exeDir = p.dirname(Platform.resolvedExecutable);
+        final helperPresent = await File(
+                p.join(exeDir, 'fna_update_helper.exe'))
+            .exists();
+        var shortcuts = '';
+        if (Platform.isWindows) {
+          final appdata =
+              Platform.environment['APPDATA'] ?? '';
+          final profile =
+              Platform.environment['USERPROFILE'] ?? '';
+          final startMenu = await File(p.join(appdata,
+                  'Microsoft', 'Windows', 'Start Menu',
+                  'Programs', 'File Namer AI',
+                  'File Namer AI.lnk'))
+              .exists();
+          final desktop = await File(p.join(
+                  profile, 'Desktop', 'File Namer AI.lnk'))
+              .exists();
+          shortcuts = ' start_menu_shortcut=$startMenu'
+              ' desktop_shortcut=$desktop';
+          if (!helperPresent) {
+            diag.log('defender-relevant: update helper exe '
+                'missing beside the app (quarantine-suspected '
+                'if it was installed); automatic install will '
+                'fall back to the manual installer');
+          }
+        }
+        diag.log('startup state: installed_fp='
+            '${shortFingerprint(_updateState.installedFingerprint)} '
+            'last_check_tag=${_updateState.lastCatalogTag} '
+            'autostart=none (no Run key, no Startup shortcut) '
+            'persistence=explorer-verb-only '
+            'exe_present=true helper_present=$helperPresent'
+            '$shortcuts'
+            '${_supportMigratedFrom.isEmpty ? '' : ' support_migrated_from=com.example/$_supportMigratedFrom'}');
+        diag.flush();
+      } catch (_) {}
       await _reconcilePendingUpdate();
       if (!mounted) return;
       setState(() {
@@ -1530,8 +1643,13 @@ class _HomePageState extends State<HomePage>
         'filenamer-update-helper.log',
         'filenamer-rollback.log',
       ]) {
-        final helperLog =
-            File(p.join(Directory.systemTemp.path, name));
+        var helperLog =
+            File(p.join(updateCacheDir().path, name));
+        if (!await helperLog.exists()) {
+          // Legacy temp location from before the cache move.
+          helperLog =
+              File(p.join(Directory.systemTemp.path, name));
+        }
         if (!await helperLog.exists()) continue;
         final lines =
             (await helperLog.readAsString()).trim().split('\n');
@@ -1667,8 +1785,8 @@ class _HomePageState extends State<HomePage>
   }
 
   /// Spawn the Windows GUI update helper (no console at all)
-  /// from a temp copy, so the installer can overwrite the
-  /// install folder. Returns its pid, or null when the helper
+  /// from its update-cache copy under its real name, so the
+  /// installer can overwrite the install folder. Returns its pid, or null when the helper
   /// exe is not present (a build from before it shipped, or a
   /// partial install) — the caller then falls back to the
   /// manual installer / keeps running. There is no batch-file
@@ -1677,13 +1795,18 @@ class _HomePageState extends State<HomePage>
     final helperSrc = File(p.join(
         p.dirname(Platform.resolvedExecutable), 'fna_update_helper.exe'));
     if (!await helperSrc.exists()) return null;
-    final helperCopy = File(p.join(
-        Directory.systemTemp.path, 'fna_update_helper-$pid.exe'));
+    final cache = updateCacheDir();
+    await cache.create(recursive: true);
+    final helperCopy =
+        File(p.join(cache.path, 'fna_update_helper.exe'));
     await helperSrc.copy(helperCopy.path);
-    final jobFile = File(p.join(
-        Directory.systemTemp.path, 'filenamer-update-job-$pid.json'));
-    job['log'] = p.join(
-        Directory.systemTemp.path, 'filenamer-update-helper.log');
+    final jobFile = File(
+        p.join(cache.path, 'filenamer-update-job.json'));
+    job['log'] =
+        p.join(cache.path, 'filenamer-update-helper.log');
+    diag.log('update cache: helper ${_cacheLabel(helperCopy.path)} '
+        'job ${_cacheLabel(jobFile.path)} '
+        'log ${_cacheLabel(job['log'] as String)}');
     await jobFile.writeAsString(jsonEncode(job));
     final helperPid =
         RustBridge.spawnHiddenExe(helperCopy.path, [jobFile.path]);
@@ -1798,37 +1921,33 @@ class _HomePageState extends State<HomePage>
     setState(() => ollamaBusy = false);
   }
 
-  /// Open a URL in the browser. Windows uses rundll32 (a GUI
-  /// program), never `cmd /c start` — cmd is a console program
-  /// and flashed a console window, and a query string's &
-  /// would split its command anyway. Logs pid + mode.
+  /// Open a URL in the browser. Windows goes through the
+  /// Rust core's ShellExecuteW — no shell/rundll child, and
+  /// a query string's & cannot split a command anyway.
   Future<void> _openUrl(String url) async {
     try {
-      final String exe;
-      final List<String> args;
-      final String flags;
       if (Platform.isWindows) {
-        exe = 'rundll32';
-        args = ['url.dll,FileProtocolHandler', url];
-        flags = '0(gui_rundll32)';
-      } else if (Platform.isMacOS) {
-        exe = 'open';
-        args = [url];
-        flags = 'n/a(open)';
-      } else {
-        exe = 'xdg-open';
-        args = [url];
-        flags = 'n/a(xdg-open)';
+        final ok = RustBridge.openUrl(url);
+        diag.log('spawn app=FileNamerAI exe=shell32-ShellExecute '
+            'args=${sanitizeSpawnArgs([url])} '
+            'flags=SW_SHOWNORMAL parent_context=open-url ok=$ok');
+        if (!ok) {
+          diag.log('defender-relevant: browser open refused '
+              '(block suspected)');
+        }
+        return;
       }
-      final proc = await Process.start(exe, args);
+      final exe = Platform.isMacOS ? 'open' : 'xdg-open';
+      final proc = await Process.start(exe, [url]);
       _logSpawn(
           pid: proc.pid,
           exe: exe,
-          args: args,
-          flags: flags,
+          args: [url],
+          flags: 'n/a(open)',
           context: 'open-url');
     } catch (e) {
-      diag.log('open url failed: $e [${errorCodeOf(e)}]');
+      diag.log('open url failed: $e [${errorCodeOf(e)}] '
+          '[${classifySpawnError(e)}]');
     }
   }
 
@@ -2841,7 +2960,11 @@ class _HomePageState extends State<HomePage>
     diag.log('update download start: $updateAssetName '
         '($updateAssetSize bytes, ${auto ? 'automatic, paced' : 'manual'})');
     try {
-      dest = File(p.join(Directory.systemTemp.path, updateAssetName));
+      final cache = updateCacheDir();
+      await cache.create(recursive: true);
+      dest = File(p.join(cache.path, updateAssetName));
+      diag.log('update cache: installer staged as '
+          '${_cacheLabel(dest.path)}');
       // Reuse an already-verified download (restart deferred
       // by fullscreen after downloading) instead of
       // fetching the installer again; re-verify from disk.
@@ -3020,7 +3143,7 @@ class _HomePageState extends State<HomePage>
       backupPath: Platform.isMacOS
           ? p.join(p.dirname(macBundleFromExe(Platform.resolvedExecutable) ?? ''),
               '.FileNamerAI.app.update-backup')
-          : p.join(Directory.systemTemp.path, 'FileNamerAI-rollback'),
+          : p.join(updateCacheDir().path, 'FileNamerAI-rollback'),
     );
     await savePendingUpdate(pending);
     try {
@@ -3045,7 +3168,7 @@ class _HomePageState extends State<HomePage>
     final installDir = p.dirname(exePath);
     final pending = await _pendingMarkerFile();
     final marker = await _installedMarkerFile();
-    final backupDir = p.join(Directory.systemTemp.path, 'FileNamerAI-rollback');
+    final backupDir = p.join(updateCacheDir().path, 'FileNamerAI-rollback');
     try {
       final helperPid = await _spawnUpdateHelper(windowsUpdateHelperJob(
         pid: pid,
@@ -3074,10 +3197,10 @@ class _HomePageState extends State<HomePage>
         diag.flush();
         exit(0);
       }
-      diag.log('update install: helper exe missing');
+      diag.log('defender-relevant: update install helper exe missing (quarantine-suspected if it was installed)');
     } catch (e) {
       diag.log('update install: helper spawn failed: $e '
-          '[${errorCodeOf(e)}]');
+          '[${errorCodeOf(e)}] [${classifySpawnError(e)}]');
     }
     setState(() {
       updateDownloading = false;

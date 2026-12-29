@@ -329,6 +329,15 @@ void main() {
       expect(errorCodeOf(e), contains('os_error=5'));
       expect(errorCodeOf(StateError('x')), contains('StateError'));
     });
+
+    test('classifyOsError names Defender outcomes', () {
+      expect(classifyOsError(226), contains('quarantined'));
+      expect(classifyOsError(225), contains('antivirus'));
+      expect(classifyOsError(1223), contains('uac-cancelled'));
+      expect(classifyOsError(5), contains('block suspected'));
+      expect(classifyOsError(2), contains('quarantine-suspected'));
+      expect(classifyOsError(null), 'other');
+    });
   });
 
   group('repeat throttle and helpers', () {
