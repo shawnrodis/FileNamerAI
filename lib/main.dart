@@ -1579,6 +1579,8 @@ class _HomePageState extends State<HomePage>
                 'missing beside the app (quarantine-suspected '
                 'if it was installed); automatic install will '
                 'fall back to the manual installer');
+            _exportDiagnosticsToDownloads(
+                'update helper exe missing (quarantine-suspected)');
           }
         }
         diag.log('startup state: installed_fp='
@@ -1719,6 +1721,8 @@ class _HomePageState extends State<HomePage>
     // Not landed: install failed / rolled back / never ran.
     diag.log('update: v${pending.version} did not land; '
         'counting the failure');
+    _exportDiagnosticsToDownloads(
+        'update v${pending.version} did not land');
     diag.flush();
     final quarantineExpired = _updateState.failedAtMs > 0 &&
         DateTime.now().millisecondsSinceEpoch - _updateState.failedAtMs >=
@@ -3024,6 +3028,7 @@ class _HomePageState extends State<HomePage>
     } catch (e) {
       final msg = e is StateError ? e.message : '$e';
       diag.log('update download/install failed after ${downloadSw.elapsedMilliseconds} ms: $msg');
+      _exportDiagnosticsToDownloads('update download/install failed');
       diag.flush();
       _unlockUpdater('download/install failed');
       if (!verified) {
@@ -3444,6 +3449,36 @@ class _HomePageState extends State<HomePage>
       _updateState.dismissedChangelogFingerprint = fp;
       await saveUpdateState(_updateState);
     }
+  }
+
+  /// Timestamped diagnostic export in the Downloads known
+  /// folder (resolved by the Rust core, never hardcoded),
+  /// ready to upload. Also fired automatically on update
+  /// failure and missing/quarantine-suspected files.
+  File? _exportDiagnosticsToDownloads(String reason) {
+    diag.flush();
+    final file = writeDiagnosticsExport(
+      dir: _downloadsDir(),
+      appName: 'FileNamerAI',
+      version: appVersion,
+      reason: reason,
+      logText: diag.readAll(),
+    );
+    diag.log(file != null
+        ? 'diagnostics export written to '
+            'Downloads/${p.basename(file.path)} reason=$reason'
+        : 'diagnostics export to Downloads failed reason=$reason');
+    diag.flush();
+    return file;
+  }
+
+  Future<void> _exportDiagnosticsLog() async {
+    _logAction('export-log-downloads', 'hit');
+    final file = _exportDiagnosticsToDownloads('manual export');
+    setState(() => _diagStatus = file != null
+        ? 'Saved ${p.basename(file.path)} in Downloads — '
+            'upload that file.'
+        : 'Could not write the diagnostics export to Downloads.');
   }
 
   Future<void> _copyDiagnosticsLog() async {
@@ -4551,6 +4586,11 @@ class _HomePageState extends State<HomePage>
           onPressed: _openDiagnosticsLog,
           icon: const Icon(Icons.description),
           label: const Text('Open log'),
+        ),
+        ElevatedButton.icon(
+          onPressed: _exportDiagnosticsLog,
+          icon: const Icon(Icons.download),
+          label: const Text('Export log to Downloads'),
         ),
         ElevatedButton.icon(
           onPressed: _sendDiagnosticsLog,

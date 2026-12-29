@@ -240,6 +240,65 @@ File? writeCrashReport({
   }
 }
 
+/// Write a timestamped diagnostic export into [dir] (the
+/// user's Downloads known folder, resolved by the caller —
+/// never hardcoded) as
+/// <appName>-diagnostics-<timestamp>.log, for uploading
+/// when something misbehaves. Treated like the crash logs:
+/// sanitized, bounded (newest ~256 KiB of log), never
+/// overwriting, pruned to the newest 10. Written on demand
+/// (Export log to Downloads) and automatically on update
+/// failure and missing/quarantine-suspected files; crashes
+/// already write their report there. Returns the file, or
+/// null when it could not be written. Never throws.
+File? writeDiagnosticsExport({
+  required Directory dir,
+  required String appName,
+  required String version,
+  required String reason,
+  String logText = '',
+  DateTime? now,
+}) {
+  try {
+    final when = now ?? DateTime.now();
+    dir.createSync(recursive: true);
+    final base = '$appName-diagnostics-${_crashStamp(when)}';
+    File? file;
+    for (var i = 1; i <= 99; i++) {
+      final name = i == 1 ? '$base.log' : '$base-$i.log';
+      final candidate =
+          File('${dir.path}${Platform.pathSeparator}$name');
+      try {
+        candidate.createSync(exclusive: true);
+        file = candidate;
+        break;
+      } on FileSystemException {
+        continue;
+      }
+    }
+    if (file == null) return null;
+    final tail = logText.length > 262144
+        ? logText.substring(logText.length - 262144)
+        : logText;
+    final body = StringBuffer()
+      ..writeln('$appName diagnostics export')
+      ..writeln('time: ${when.toIso8601String()}')
+      ..writeln('reason: $reason')
+      ..writeln('version: $version')
+      ..writeln('os: ${Platform.operatingSystem} '
+          '${Platform.operatingSystemVersion}')
+      ..writeln()
+      ..writeln('recent log (newest lines, sanitized):')
+      ..writeln(tail.trim().isEmpty ? '(empty)' : tail.trim());
+    file.writeAsStringSync(
+        redactForIssue(redactSensitive(body.toString())));
+    pruneCrashLogs(dir, '$appName-diagnostics-');
+    return file;
+  } catch (_) {
+    return null;
+  }
+}
+
 /// Sanitize spawn arguments for the diagnostics log: URL
 /// query/fragment stripped (a Send-log URL carries the log
 /// itself there), paths/emails/IPs/tokens redacted, each arg

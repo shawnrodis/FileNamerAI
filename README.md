@@ -93,7 +93,12 @@ autostart — there is none — Explorer-menu persistence, and
 whether the exe, helper, and shortcuts are present, so a
 quarantined file shows up in the log), update-cache names,
 and Defender-relevant error classification (quarantined,
-blocked, declined). No naming or update behaviour changed.
+blocked, declined). Export log to Downloads (Settings >
+Diagnostics) saves a timestamped, sanitized diagnostics
+copy in your Downloads folder to upload, and one is
+written there automatically when an update fails or a
+file looks quarantined — crash reports already land
+there too. No naming or update behaviour changed.
 
 Patched 2026-12-28: diagnostics and update-check hardening.
 The log now carries arch/pid/hidden at startup (quick rename

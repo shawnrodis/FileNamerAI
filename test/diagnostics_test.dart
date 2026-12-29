@@ -338,6 +338,28 @@ void main() {
       expect(classifyOsError(2), contains('quarantine-suspected'));
       expect(classifyOsError(null), 'other');
     });
+
+    test('diagnostics export is timestamped, sanitized, pruned',
+        () async {
+      final dir =
+          await Directory.systemTemp.createTemp('diag-export-');
+      addTearDown(() => dir.delete(recursive: true));
+      final file = writeDiagnosticsExport(
+        dir: dir,
+        appName: 'FileNamerAI',
+        version: '1.4.13',
+        reason: 'test export',
+        logText: 'hello C:\\Users\\someone\\secret.txt',
+        now: DateTime(2026, 12, 28, 23, 0, 0),
+      );
+      expect(file, isNotNull);
+      expect(file!.path, contains(
+          'FileNamerAI-diagnostics-20261228-230000.log'));
+      final text = await file.readAsString();
+      expect(text, contains('reason: test export'));
+      expect(text, contains('version: 1.4.13'));
+      expect(text, isNot(contains('someone')));
+    });
   });
 
   group('repeat throttle and helpers', () {
