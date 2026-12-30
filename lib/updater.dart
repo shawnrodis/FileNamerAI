@@ -194,20 +194,41 @@ String? macBundleFromExe(String exePath) {
 ///
 /// Paths arrive as argv — never interpolated into the script:
 ///   argv: pid target_app staged_app backup_app log_file dmg_path
-///         exe_name pending_marker installed_marker
+///         exe_name pending_marker installed_marker outcome_marker
+/// The outcome marker records landed/failed explicitly, so the
+/// app counts only real install failures — a helper that never
+/// ran (or a manual install never completed) writes nothing and
+/// is not counted toward the auto-block.
 /// RAW string on purpose: every $ below must reach sh literally.
 const String macUpdateHelperScript = r'''#!/bin/sh
 # FileNamerAI macOS self-update helper.
-# argv: pid target staged backup log dmg exe_name pending marker
+# argv: pid target staged backup log dmg exe_name pending marker outcome
 PID="$1"; TARGET="$2"; STAGED="$3"; BACKUP="$4"; LOG="$5"; DMG="$6"
-EXE_NAME="$7"; PENDING="$8"; MARKER="$9"
+EXE_NAME="$7"; PENDING="$8"; MARKER="$9"; OUTCOME="${10:-}"
 exec >>"$LOG" 2>&1
+outcome() {
+  if [ -n "$OUTCOME" ]; then
+    printf '%s\n' "$1" > "$OUTCOME.tmp" && mv -f "$OUTCOME.tmp" "$OUTCOME"
+  fi
+}
+proof_line() {
+  # $1 = old|new, $2 = bundle. Size + SHA-256 of the exe and
+  # the build stamp are logged as proof evidence; the swap
+  # itself (a verified staged bundle moved in) is the proof,
+  # never a timestamp alone.
+  _exe="$2/Contents/MacOS/$EXE_NAME"
+  _size=$(stat -f%z "$_exe" 2>/dev/null || echo 0)
+  _hash=$(shasum -a 256 "$_exe" 2>/dev/null | cut -c1-16)
+  _stamp=$(cat "$2/Contents/Resources/build-stamp.txt" 2>/dev/null)
+  echo "helper: proof $1 exe_size=$_size exe_sha256_prefix=$_hash build_stamp=$_stamp"
+}
+proof_line old "$TARGET"
 echo "helper: start app=FileNamerAI pid=$$ exe=filenamer-update-helper.sh mode=update parent_pid=$PID flags=detached parent_context=mac-update-helper"
 echo "helper: waiting for pid $PID"
 i=0
 while kill -0 "$PID" 2>/dev/null; do
   i=$((i+1))
-  if [ "$i" -gt 600 ]; then echo "helper: app did not quit in 60s, aborting"; rm -f "$PENDING"; exit 1; fi
+  if [ "$i" -gt 600 ]; then echo "helper: app did not quit in 60s, aborting"; outcome "failed reason=app-did-not-quit"; rm -f "$PENDING"; exit 1; fi
   sleep 0.1
 done
 rollback() {
@@ -216,11 +237,13 @@ rollback() {
   if [ -e "$BACKUP" ]; then mv "$BACKUP" "$TARGET"; fi
   xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null
   rm -f "$PENDING" "$MARKER"
+  outcome "failed reason=rollback"
   open "$TARGET"
 }
 rm -rf "$BACKUP"
 if ! mv "$TARGET" "$BACKUP"; then
   echo "helper: could not move old bundle aside"
+  outcome "failed reason=move-old-aside"
   rm -f "$PENDING"
   open "$TARGET"
   exit 1
@@ -231,7 +254,8 @@ if ! mv "$STAGED" "$TARGET"; then
   exit 1
 fi
 xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null
-if [ ! -x "$TARGET/Contents/MacOS/$EXE_NAME" ]; then
+proof_line new "$TARGET"
+if [ ! -x "$TARGET/Contents/MacOS/$EXE_NAME" ] || [ ! -s "$TARGET/Contents/MacOS/$EXE_NAME" ]; then
   echo "helper: new bundle missing executable"
   rollback
   exit 1
@@ -246,6 +270,7 @@ if ! open "$TARGET"; then
   rollback
   exit 1
 fi
+outcome "landed"
 echo "helper: spawn app=FileNamerAI exe=open args=FileNamerAI.app flags=n/a parent_context=mac-update-helper-relaunch"
 echo "helper: update installed and relaunched"
 echo "helper: exit app=FileNamerAI pid=$$ exe=filenamer-update-helper.sh code=0 parent_context=mac-update-helper"
@@ -264,10 +289,15 @@ exit 0
 /// The helper waits for [pid] to exit, backs up [installDir],
 /// runs the NSIS installer silently (/S /D=[installDir]),
 /// proves the new build landed (installer exit code, exe
-/// present, version.txt at [expectedVersion] and changed from
-/// the old marker when one existed), promotes the pending
-/// marker only on proof, otherwise restores the backup, and
-/// relaunches either way. The backup is kept after a proven
+/// present and rewritten — renamed aside before the installer
+/// ran — or payload hash/size changed, version.txt at
+/// [expectedVersion]; never a timestamp alone, so a
+/// same-version reinstall whose version.txt is byte-identical
+/// still lands instead of restoring the backup and counting a
+/// failure), promotes the pending marker only on proof,
+/// otherwise restores the backup, and relaunches either way.
+/// [outcomeMarker] records landed/failed explicitly so only
+/// real failures count toward the auto-block. The backup is kept after a proven
 /// install until the new build's first launch succeeds
 /// (crash-on-first-launch guard in the app deletes it).
 Map<String, dynamic> windowsUpdateHelperJob({
@@ -279,6 +309,7 @@ Map<String, dynamic> windowsUpdateHelperJob({
   required String installedMarker,
   required String backupDir,
   required String expectedVersion,
+  required String outcomeMarker,
 }) =>
     {
       'mode': 'update',
@@ -290,6 +321,7 @@ Map<String, dynamic> windowsUpdateHelperJob({
       'installed_marker': installedMarker,
       'backup_dir': backupDir,
       'expected_version': expectedVersion,
+      'outcome_marker': outcomeMarker,
     };
 
 /// Crash-on-first-launch rollback job for the same GUI helper:
@@ -548,4 +580,263 @@ bool updateQuarantineBlocks({
   if (failedAtMs <= 0) return false; // legacy: no timestamp, retry
   final ageMs = nowMs - failedAtMs;
   return ageMs >= 0 && ageMs < updateQuarantineWindow.inMilliseconds;
+}
+
+// ------------------------------------------------- failure counting
+//
+// Only a real failure counts toward the auto-block: the
+// install helper ran and reported "failed" (installer error,
+// proof mismatch, rollback), or the new build crashed on
+// first launch. A pending record with no outcome — helper
+// never ran, manual installer never completed, proof
+// inconclusive — counts nothing; the update is simply
+// offered again. A proven success clears the record whatever
+// fingerprint it named, and seeing a new fingerprint clears
+// an old fingerprint's record: a patched build is never
+// blocked by its predecessor's failures.
+
+/// What the install helper reported, from its outcome marker.
+enum UpdateOutcome { landed, failed, unknown }
+
+/// Parse an outcome marker ("landed" / "failed reason=...").
+/// Anything else (missing file, torn write) is unknown.
+UpdateOutcome parseUpdateOutcome(String text) {
+  final t = text.trim();
+  if (t == 'landed' || t.startsWith('landed ')) {
+    return UpdateOutcome.landed;
+  }
+  if (t == 'failed' || t.startsWith('failed ')) {
+    return UpdateOutcome.failed;
+  }
+  return UpdateOutcome.unknown;
+}
+
+/// The failed-update record after an outcome, as
+/// (fingerprint, count, failedAtMs). [outcome] failed counts
+/// one real failure (same fingerprint inside the quarantine
+/// window increments; a new fingerprint, an expired window,
+/// or a legacy no-timestamp record starts at 1). Landed
+/// clears. Unknown changes nothing.
+({String fingerprint, int count, int failedAtMs})
+    failedUpdateAfterOutcome({
+  required UpdateOutcome outcome,
+  required String pendingFingerprint,
+  required String failedFingerprint,
+  required int failedCount,
+  required int failedAtMs,
+  required int nowMs,
+}) {
+  switch (outcome) {
+    case UpdateOutcome.landed:
+      return (fingerprint: '', count: 0, failedAtMs: 0);
+    case UpdateOutcome.unknown:
+      return (
+        fingerprint: failedFingerprint,
+        count: failedCount,
+        failedAtMs: failedAtMs
+      );
+    case UpdateOutcome.failed:
+      final expired = failedAtMs > 0 &&
+          nowMs - failedAtMs >= updateQuarantineWindow.inMilliseconds;
+      if (failedFingerprint == pendingFingerprint &&
+          failedAtMs > 0 &&
+          !expired) {
+        return (
+          fingerprint: pendingFingerprint,
+          count: failedCount + 1,
+          failedAtMs: nowMs
+        );
+      }
+      return (
+        fingerprint: pendingFingerprint,
+        count: 1,
+        failedAtMs: nowMs
+      );
+  }
+}
+
+/// True when a check that just saw [observedFingerprint]
+/// should clear the failed record: the observed build is a
+/// new fingerprint (never blocked by the old one's failures),
+/// or it is the failed fingerprint but now installed/current
+/// (it landed after all, e.g. manually).
+bool failedUpdateClearedByCheck({
+  required String failedFingerprint,
+  required String observedFingerprint,
+  required String installedFingerprint,
+}) {
+  if (failedFingerprint.isEmpty || observedFingerprint.isEmpty) {
+    return false;
+  }
+  return observedFingerprint != failedFingerprint ||
+      installedFingerprint == failedFingerprint;
+}
+
+// ------------------------------------------- Launching Reality deferral
+//
+// Launching Reality is the fleet's one GitHub catalog poller;
+// it publishes <Documents>/Launching Reality/state.json
+// (LAUNCHING_REALITY_DIR overrides the folder) with
+// generated_at + catalog{last_success_at, stale_reason} +
+// apps[{id, label, update_state}] (epoch seconds; id is the
+// repo name, update_state is current|owed|unknown). While
+// that state is fresh, this app's periodic check is redundant
+// GitHub traffic, so it defers: generated within ~20 min,
+// catalog last success within ~30 min, no stale_reason, and
+// this app current or owed (owed = Launching Reality already
+// knows and owns the install). Anything else — missing,
+// corrupt, stale, unknown, app absent — checks standalone
+// exactly as before. Explicit checks (manual Check /
+// Reinstall, and the opening check) never defer.
+
+/// state.json heartbeat freshness window.
+const Duration launchingRealityGeneratedFresh =
+    Duration(minutes: 20);
+
+/// Catalog last-success freshness window.
+const Duration launchingRealityCatalogFresh =
+    Duration(minutes: 30);
+
+/// Clock skew tolerated on state.json timestamps.
+const Duration launchingRealityClockSkew =
+    Duration(minutes: 5);
+
+/// Next periodic attempt after deferring to Launching
+/// Reality: ~10 min plus up to ~5 min jitter, so the fleet
+/// does not all re-read state.json (or fall back to GitHub)
+/// in the same minute.
+Duration launchingRealityDeferDelay(double jitter01) {
+  final jitter = jitter01.clamp(0.0, 1.0);
+  return Duration(seconds: 600 + (300 * jitter).round());
+}
+
+/// Epoch seconds from a state.json timestamp: an int/double
+/// (seconds, or milliseconds when implausibly large), a
+/// numeric string, or an ISO-8601 string. Null when unusable.
+int? launchingRealityEpochSeconds(dynamic value) {
+  if (value is num) {
+    final v = value.toDouble();
+    if (v <= 0) return null;
+    // Milliseconds since epoch are ~1.7e12; seconds ~1.7e9.
+    return v > 100000000000 ? (v / 1000).floor() : v.floor();
+  }
+  if (value is String) {
+    final t = value.trim();
+    if (t.isEmpty) return null;
+    final n = num.tryParse(t);
+    if (n != null) return launchingRealityEpochSeconds(n);
+    final dt = DateTime.tryParse(t);
+    if (dt == null) return null;
+    return dt.millisecondsSinceEpoch ~/ 1000;
+  }
+  return null;
+}
+
+String _normalizeAppKey(dynamic value) =>
+    (value is String ? value : '')
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]'), '');
+
+/// Decision for one periodic check against a decoded
+/// state.json (or null when missing/corrupt). [explicit]
+/// (manual/opening) and non-[periodic] checks never defer.
+/// [reason] is a short slug for the throttled log line;
+/// [updateState]/ages are set when the app entry was found.
+({
+  bool defer,
+  String reason,
+  String updateState,
+  int? generatedAgeSeconds,
+  int? catalogAgeSeconds,
+}) launchingRealityDeferral({
+  required Map<String, dynamic>? state,
+  required DateTime now,
+  required bool periodic,
+  required bool explicit,
+}) {
+  ({bool defer, String reason, String updateState,
+      int? generatedAgeSeconds, int? catalogAgeSeconds})
+      no(String reason,
+              {String updateState = '',
+              int? generatedAgeSeconds,
+              int? catalogAgeSeconds}) =>
+          (
+            defer: false,
+            reason: reason,
+            updateState: updateState,
+            generatedAgeSeconds: generatedAgeSeconds,
+            catalogAgeSeconds: catalogAgeSeconds,
+          );
+  if (explicit) return no('explicit');
+  if (!periodic) return no('not-periodic');
+  if (state == null) return no('no-state');
+  final nowSec = now.millisecondsSinceEpoch ~/ 1000;
+  final generated =
+      launchingRealityEpochSeconds(state['generated_at']);
+  if (generated == null) return no('no-generated-at');
+  final generatedAge = nowSec - generated;
+  if (generatedAge < -launchingRealityClockSkew.inSeconds ||
+      generatedAge > launchingRealityGeneratedFresh.inSeconds) {
+    return no('generated-stale', generatedAgeSeconds: generatedAge);
+  }
+  final catalog = state['catalog'];
+  if (catalog is! Map) {
+    return no('no-catalog', generatedAgeSeconds: generatedAge);
+  }
+  final staleReason = catalog['stale_reason'];
+  if (staleReason is String && staleReason.trim().isNotEmpty) {
+    return no('catalog-stale',
+        generatedAgeSeconds: generatedAge);
+  }
+  if (staleReason != null && staleReason is! String) {
+    return no('catalog-stale',
+        generatedAgeSeconds: generatedAge);
+  }
+  final lastSuccess =
+      launchingRealityEpochSeconds(catalog['last_success_at']);
+  if (lastSuccess == null) {
+    return no('no-catalog-success',
+        generatedAgeSeconds: generatedAge);
+  }
+  final catalogAge = nowSec - lastSuccess;
+  if (catalogAge < -launchingRealityClockSkew.inSeconds ||
+      catalogAge > launchingRealityCatalogFresh.inSeconds) {
+    return no('catalog-old',
+        generatedAgeSeconds: generatedAge,
+        catalogAgeSeconds: catalogAge);
+  }
+  final apps = state['apps'];
+  if (apps is! List) {
+    return no('no-apps',
+        generatedAgeSeconds: generatedAge,
+        catalogAgeSeconds: catalogAge);
+  }
+  for (final app in apps) {
+    if (app is! Map) continue;
+    // id is the repo name (FileNamerAI); label is the
+    // display name (File Namer AI). Either identifies us.
+    if (_normalizeAppKey(app['id']) != 'filenamerai' &&
+        _normalizeAppKey(app['label']) != 'filenamerai') {
+      continue;
+    }
+    final updateState =
+        (app['update_state'] as String?)?.trim().toLowerCase() ??
+            '';
+    if (updateState == 'current' || updateState == 'owed') {
+      return (
+        defer: true,
+        reason: 'fresh-$updateState',
+        updateState: updateState,
+        generatedAgeSeconds: generatedAge,
+        catalogAgeSeconds: catalogAge,
+      );
+    }
+    return no('app-$updateState',
+        updateState: updateState,
+        generatedAgeSeconds: generatedAge,
+        catalogAgeSeconds: catalogAge);
+  }
+  return no('app-absent',
+      generatedAgeSeconds: generatedAge,
+      catalogAgeSeconds: catalogAge);
 }

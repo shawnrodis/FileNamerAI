@@ -245,6 +245,12 @@ void main() {
         'rollback',
         'open "\$TARGET"',
         'mv -f "\$PENDING" "\$MARKER"',
+        'OUTCOME="\${10:-}"',
+        'outcome "landed"',
+        'outcome "failed reason=rollback"',
+        'proof_line old',
+        'proof_line new',
+        'build-stamp.txt',
       ]) {
         expect(macUpdateHelperScript.contains(needle), isTrue,
             reason: 'helper missing $needle');
@@ -272,10 +278,12 @@ void main() {
         installedMarker: r'C:\Users\x y\installed.txt',
         backupDir: r'C:\Users\x y\Temp\FileNamerAI-rollback',
         expectedVersion: '1.4.13',
+        outcomeMarker: r'C:\Users\x y\outcome.txt',
       );
       expect(job['mode'], 'update');
       expect(job['pid'], 1234);
       expect(job['expected_version'], '1.4.13');
+      expect(job['outcome_marker'], r'C:\Users\x y\outcome.txt');
       // Spaces/% in paths are fine: JSON, never a batch file.
       expect(job['install_dir'], contains('x y'));
     });
@@ -509,4 +517,181 @@ void main() {
           'Installing…');
     });
   });
+  group('update outcome / failure counting', () {
+    test('parse landed/failed/unknown', () {
+      expect(parseUpdateOutcome('landed\n'), UpdateOutcome.landed);
+      expect(parseUpdateOutcome('failed reason=proof'),
+          UpdateOutcome.failed);
+      expect(parseUpdateOutcome(''), UpdateOutcome.unknown);
+      expect(parseUpdateOutcome('garbage'), UpdateOutcome.unknown);
+    });
+
+    const now = 1000000000000;
+    ({String fingerprint, int count, int failedAtMs}) after(
+            UpdateOutcome outcome,
+            {String pending = 'fp-new',
+            String failed = 'fp-new',
+            int count = 1,
+            int at = now - 3600000}) =>
+        failedUpdateAfterOutcome(
+          outcome: outcome,
+          pendingFingerprint: pending,
+          failedFingerprint: failed,
+          failedCount: count,
+          failedAtMs: at,
+          nowMs: now,
+        );
+
+    test('only a reported failure counts', () {
+      // Helper never ran / manual never completed: no count.
+      expect(after(UpdateOutcome.unknown).count, 1);
+      expect(after(UpdateOutcome.unknown, failed: '', count: 0, at: 0).count,
+          0);
+      // Real failure increments toward the auto-block.
+      expect(after(UpdateOutcome.failed).count, 2);
+      expect(after(UpdateOutcome.failed).failedAtMs, now);
+    });
+    test('new fingerprint / expired / legacy starts at 1', () {
+      expect(after(UpdateOutcome.failed, pending: 'fp-other').count, 1);
+      expect(
+          after(UpdateOutcome.failed,
+                  at: now - updateQuarantineWindow.inMilliseconds)
+              .count,
+          1);
+      expect(after(UpdateOutcome.failed, at: 0).count, 1);
+    });
+    test('landed clears whatever fingerprint failed before', () {
+      final r = after(UpdateOutcome.landed, pending: 'fp-other', count: 5);
+      expect(r.fingerprint, '');
+      expect(r.count, 0);
+      expect(r.failedAtMs, 0);
+    });
+    test('check clears on new fingerprint or now-installed', () {
+      expect(
+          failedUpdateClearedByCheck(
+              failedFingerprint: 'fp-old',
+              observedFingerprint: 'fp-new',
+              installedFingerprint: 'fp-old'),
+          isTrue);
+      expect(
+          failedUpdateClearedByCheck(
+              failedFingerprint: 'fp-a',
+              observedFingerprint: 'fp-a',
+              installedFingerprint: 'fp-a'),
+          isTrue);
+      // Same failed build, still not installed: keep counting.
+      expect(
+          failedUpdateClearedByCheck(
+              failedFingerprint: 'fp-a',
+              observedFingerprint: 'fp-a',
+              installedFingerprint: 'fp-before'),
+          isFalse);
+      expect(
+          failedUpdateClearedByCheck(
+              failedFingerprint: '',
+              observedFingerprint: 'fp-new',
+              installedFingerprint: ''),
+          isFalse);
+    });
+  });
+
+  group('Launching Reality deferral', () {
+    final now = DateTime.utc(2026, 12, 30, 12);
+    int epoch(DateTime t) => t.millisecondsSinceEpoch ~/ 1000;
+    Map<String, dynamic> state({
+      DateTime? generated,
+      DateTime? catalogSuccess,
+      String? staleReason,
+      String updateState = 'current',
+      String id = 'FileNamerAI',
+      String label = 'File Namer AI',
+      bool includeApp = true,
+    }) =>
+        {
+          'generated_at': epoch(generated ?? now),
+          'catalog': {
+            'last_success_at':
+                epoch(catalogSuccess ?? now.subtract(const Duration(minutes: 5))),
+            'stale_reason': staleReason,
+          },
+          'apps': [
+            if (includeApp)
+              {'id': id, 'label': label, 'update_state': updateState},
+            {'id': 'Homestead', 'label': 'Homestead', 'update_state': 'owed'},
+          ],
+        };
+    bool defer(Map<String, dynamic>? s,
+            {bool periodic = true, bool explicit = false}) =>
+        launchingRealityDeferral(
+                state: s, now: now, periodic: periodic, explicit: explicit)
+            .defer;
+
+    test('fresh current and owed defer periodic checks', () {
+      expect(defer(state()), isTrue);
+      expect(defer(state(updateState: 'owed')), isTrue);
+      // Label alone identifies the app too.
+      expect(defer(state(id: 'something-else')), isTrue);
+    });
+    test('explicit and non-periodic checks never defer', () {
+      expect(defer(state(), explicit: true), isFalse);
+      expect(defer(state(), periodic: false), isFalse);
+    });
+    test('freshness windows: generated ~20m, catalog ~30m', () {
+      expect(
+          defer(state(
+              generated: now.subtract(const Duration(minutes: 20)))),
+          isTrue);
+      expect(
+          defer(state(
+              generated: now.subtract(const Duration(minutes: 21)))),
+          isFalse);
+      expect(
+          defer(state(
+              catalogSuccess:
+                  now.subtract(const Duration(minutes: 30)))),
+          isTrue);
+      expect(
+          defer(state(
+              catalogSuccess:
+                  now.subtract(const Duration(minutes: 31)))),
+          isFalse);
+      // Small clock skew tolerated, large future stamp not.
+      expect(
+          defer(state(generated: now.add(const Duration(minutes: 2)))),
+          isTrue);
+      expect(
+          defer(state(generated: now.add(const Duration(hours: 2)))),
+          isFalse);
+    });
+    test('stale, unknown, absent, missing: standalone', () {
+      expect(defer(state(staleReason: 'rate-limit')), isFalse);
+      expect(defer(state(updateState: 'unknown')), isFalse);
+      expect(defer(state(includeApp: false)), isFalse);
+      expect(defer(null), isFalse);
+      expect(defer({}), isFalse);
+      expect(
+          defer({
+            'generated_at': epoch(now),
+            'catalog': {'last_success_at': null, 'stale_reason': null},
+            'apps': [
+              {'id': 'FileNamerAI', 'label': 'x', 'update_state': 'current'}
+            ],
+          }),
+          isFalse);
+    });
+    test('timestamps: epoch seconds, ms, ISO string', () {
+      expect(launchingRealityEpochSeconds(epoch(now)), epoch(now));
+      expect(launchingRealityEpochSeconds(now.millisecondsSinceEpoch),
+          epoch(now));
+      expect(launchingRealityEpochSeconds(now.toIso8601String()), epoch(now));
+      expect(launchingRealityEpochSeconds(null), isNull);
+      expect(launchingRealityEpochSeconds('nope'), isNull);
+    });
+    test('defer delay carries ~5m jitter', () {
+      expect(launchingRealityDeferDelay(0), const Duration(minutes: 10));
+      expect(launchingRealityDeferDelay(1), const Duration(minutes: 15));
+      expect(launchingRealityDeferDelay(0.5).inSeconds, 750);
+    });
+  });
+
 }

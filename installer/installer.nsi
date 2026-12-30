@@ -11,6 +11,10 @@
 !define APP_VERSION "1.4.13"
 !define APP_PUBLISHER "Shawn Rodis"
 !define APP_URL "https://github.com/shawnrodis/FileNamerAI"
+; CI passes /DBUILD_STAMP=<commit>; local builds stamp "local".
+!ifndef BUILD_STAMP
+  !define BUILD_STAMP "local"
+!endif
 
 Name "${APP_NAME} ${APP_VERSION}"
 OutFile "FileNamerAI-Setup-v${APP_VERSION}.exe"
@@ -56,11 +60,13 @@ Section "File Namer AI" SecApp
   Delete "$INSTDIR\FileNamerAI.exe"
   ; All files from the Flutter Windows Release folder, including data/.
   File /r "staging\*.*"
-  ; Version marker: the auto-update helper proves the new build
-  ; landed by this file changing to the expected version
-  ; (same-version patches included — compile date/time differ).
+  ; Version marker / build stamp: version, compile date/time,
+  ; and the CI commit (BUILD_STAMP, passed by the workflow).
+  ; The auto-update helper logs it as proof evidence but never
+  ; rests proof on this timestamp alone — a same-version
+  ; reinstall can carry an identical stamp and must still land.
   FileOpen $0 "$INSTDIR\version.txt" w
-  FileWrite $0 "${APP_VERSION} ${__DATE__} ${__TIME__}"
+  FileWrite $0 "${APP_VERSION} ${__DATE__} ${__TIME__} ${BUILD_STAMP}"
   FileClose $0
   ; Drop the previous icon files; shortcuts and the right-click
   ; menu now point at the backgroundless FileNamerAI-v4.ico.

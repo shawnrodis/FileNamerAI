@@ -217,8 +217,20 @@ jobs:
           else
             echo "::warning::actool 26+ unavailable; shipping icns fallback only"
           fi
+      - name: Run unit tests
+        run: |
+          cp test/updater_test.dart app/test/updater_test.dart
+          cp test/diagnostics_test.dart app/test/diagnostics_test.dart
+          cp test/batch_test.dart app/test/batch_test.dart
+          rm -f app/test/widget_test.dart
+          cd app
+          flutter test test/updater_test.dart test/diagnostics_test.dart test/batch_test.dart
       - name: Ad-hoc codesign (deliberately unsigned)
         run: |
+          # Build stamp inside the bundle (before signing):
+          # the update helper logs old/new stamp + exe
+          # size/hash as proof evidence.
+          printf '%s %s\n' "$GITHUB_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > app/build/macos/Build/Products/Release/filenamer_ai_flutter.app/Contents/Resources/build-stamp.txt
           mv app/build/macos/Build/Products/Release/filenamer_ai_flutter.app dist/FileNamerAI.app
           codesign --force --deep --sign - dist/FileNamerAI.app
           codesign --verify --verbose=2 dist/FileNamerAI.app

@@ -98,7 +98,7 @@ jobs:
           $env:PATH += ';C:\Program Files (x86)\NSIS'
           Copy-Item -Recurse -Force app/build/windows/x64/runner/Release installer/staging
           cd installer
-          makensis installer.nsi
+          makensis "/DBUILD_STAMP=$env:GITHUB_SHA" installer.nsi
           $info = (Get-Item FileNamerAI-Setup-v1.4.13.exe).VersionInfo
           if ($info.CompanyName -ne "Shawn Rodis") { throw "installer CompanyName '$($info.CompanyName)'" }
           if (-not $info.FileVersion.StartsWith("1.4.13")) { throw "installer FileVersion '$($info.FileVersion)'" }

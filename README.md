@@ -69,10 +69,26 @@ computer.
 
 The single exception is updates. The app checks GitHub for a newer
 release of File Namer AI itself when it opens and every ~10 minutes
-while open, and installs it automatically. That request carries no
-file data.
+while open (periodic checks defer to Launching Reality while its
+catalog state is fresh), and installs it automatically. That
+request carries no file data.
 
 ## Updates
+
+Patched 2026-12-30 (same v1.4.13, rebuilt in place): the Windows
+update proof no longer rests on version.txt changing — a
+same-version reinstall with an identical stamp used to restore
+the backup, count a failure, and auto-block after two. The helper
+now renames the exe and stamp aside before the installer runs
+(a locked exe can be renamed when it cannot be overwritten),
+proves the payload by hash/size/build stamp, never restores over
+a verified install, and records landed/failed explicitly so only
+real failures count; a proven install or a new patched build
+clears the failure record. Periodic update checks also defer to
+Launching Reality while its published catalog state is fresh and
+this app is current or owed (manual and opening checks still ask
+GitHub directly); missing or stale state checks standalone as
+before. The in-app update check offers it as a patched build.
 
 Patched 2026-12-28 (Defender hardening, same v1.4.13,
 rebuilt in place): the app, Rust core, update helper, and
