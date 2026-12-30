@@ -675,13 +675,12 @@ bool failedUpdateClearedByCheck({
 // ------------------------------------------- Launching Reality deferral
 //
 // Launching Reality is the fleet's one GitHub catalog poller;
-// it publishes <Documents>/Launching Reality/state.json —
-// on macOS ~/Library/Application Support/Launching Reality/
-// state.json, Documents only as fallback (the lookup in
-// main.dart probes Application Support first and touches
-// Documents solely when that file is absent, since touching
-// Documents can raise a TCC prompt; LAUNCHING_REALITY_DIR
-// overrides the folder exclusively) — with
+// it publishes <Documents>/Launching Reality/state.json on
+// Windows — on macOS only ~/Library/Application Support/
+// Launching Reality/state.json, never Documents (touching
+// Documents can raise a TCC prompt, and a stale Documents
+// copy must not be read; LAUNCHING_REALITY_DIR overrides
+// the folder exclusively) — with
 // generated_at + catalog{last_success_at, stale_reason} +
 // apps[{id, label, update_state}] (epoch seconds; id is the
 // repo name, update_state is current|owed|unknown). While
@@ -693,6 +692,49 @@ bool failedUpdateClearedByCheck({
 // corrupt, stale, unknown, app absent — checks standalone
 // exactly as before. Explicit checks (manual Check /
 // Reinstall, and the opening check) never defer.
+
+/// Pure LR state path decision. On macOS the only path
+/// is ~/Library/Application Support/Launching Reality/
+/// state.json — a Documents path is never constructed,
+/// even as a fallback; a missing file there means LR
+/// state is absent and the standalone check runs.
+/// Off-Mac, Documents as before. The override is
+/// exclusive everywhere. Returns (path, source).
+(String?, String) launchingRealityStatePath({
+  required bool isMacOS,
+  required String home,
+  required String? documentsPath,
+  required String overrideDir,
+}) {
+  final override = overrideDir.trim();
+  if (override.isNotEmpty) {
+    return (
+      override.toLowerCase().endsWith('.json')
+          ? override
+          : '$override/state.json',
+      'override'
+    );
+  }
+  if (isMacOS) {
+    if (home.isEmpty) return (null, 'none');
+    return (
+      '$home/Library/Application Support/Launching Reality/state.json',
+      'application_support'
+    );
+  }
+  if (documentsPath == null || documentsPath.isEmpty) {
+    return (null, 'none');
+  }
+  return ('$documentsPath/Launching Reality/state.json', 'documents');
+}
+
+/// Age bucket for LR state selection logging (pure).
+String launchingRealityAgeBucket(int? ageSeconds) {
+  if (ageSeconds == null) return 'absent';
+  if (ageSeconds <= 20 * 60) return 'fresh';
+  if (ageSeconds <= 3600) return 'aging';
+  return 'stale';
+}
 
 /// state.json heartbeat freshness window.
 const Duration launchingRealityGeneratedFresh =

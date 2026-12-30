@@ -1478,6 +1478,7 @@ class _HomePageState extends State<HomePage>
   PendingUpdate? _pendingProof;
   DateTime? _lastLrDeferLogAt;
   String _lastLrDeferReason = '';
+  String _lastLrSelectionKey = '';
   final _rng = Random();
   String menuStatus = 'Not checked';
   bool menuInstalled = false;
@@ -2817,9 +2818,9 @@ class _HomePageState extends State<HomePage>
   }
 
   /// Launching Reality deferral for periodic checks: while
-  /// its state.json (<Documents>/Launching Reality; on
-  /// macOS ~/Library/Application Support/Launching Reality
-  /// first, Documents only as fallback; or
+  /// its state.json (<Documents>/Launching Reality on
+  /// Windows; on macOS only ~/Library/Application Support/
+  /// Launching Reality, never Documents; or
   /// LAUNCHING_REALITY_DIR) is fresh and this app is current
   /// or owed, Launching Reality is already polling GitHub
   /// for the fleet, so the periodic check skips GitHub and
@@ -2832,34 +2833,39 @@ class _HomePageState extends State<HomePage>
     try {
       final override =
           (Platform.environment['LAUNCHING_REALITY_DIR'] ?? '').trim();
-      File? file;
-      if (override.isNotEmpty) {
-        // Exclusive: no fallback past the override.
-        file = override.toLowerCase().endsWith('.json')
-            ? File(override)
-            : File(p.join(override, 'state.json'));
-      } else {
-        // macOS publishes under Application Support now;
-        // probe that first and only resolve/touch the
-        // Documents fallback when it has no file (touching
-        // Documents can raise a TCC prompt). Elsewhere
-        // Documents is the only location, as before.
-        final home = Platform.environment['HOME'] ?? '';
-        if (Platform.isMacOS && home.isNotEmpty) {
-          final support = File(p.join(home, 'Library',
-              'Application Support', 'Launching Reality',
-              'state.json'));
-          if (await support.exists()) file = support;
-        }
-        if (file == null) {
-          final docs = await getApplicationDocumentsDirectory();
-          file = File(
-              p.join(docs.path, 'Launching Reality', 'state.json'));
-        }
-      }
+      // Documents is only resolved off-Mac: on macOS no
+      // Documents path is constructed, let alone touched
+      // (TCC prompt; stale-copy reads).
+      final docsPath = Platform.isMacOS
+          ? null
+          : (await getApplicationDocumentsDirectory()).path;
+      final (path, source) = launchingRealityStatePath(
+        isMacOS: Platform.isMacOS,
+        home: Platform.environment['HOME'] ?? '',
+        documentsPath: docsPath,
+        overrideDir: override,
+      );
+      final file = path == null ? null : File(path);
+      int? ageSeconds;
       if (file != null && await file.exists()) {
+        ageSeconds = DateTime.now()
+            .difference(await file.lastModified())
+            .inSeconds;
         final decoded = jsonDecode(await file.readAsString());
         if (decoded is Map<String, dynamic>) state = decoded;
+      }
+      // Selection logging on change only: source, path,
+      // age bucket; warn absent/stale with the reason.
+      final bucket = launchingRealityAgeBucket(ageSeconds);
+      final key = '$path|$source|$bucket';
+      if (key != _lastLrSelectionKey) {
+        _lastLrSelectionKey = key;
+        diag.log('lr-state selection source=$source path=$path '
+            'state_age=${ageSeconds == null ? 'absent' : '${ageSeconds}s'} '
+            'bucket=$bucket purpose=update-deferral'
+            '${bucket == 'absent' ? ' stale_reason=no state.json in the chosen base; standalone check runs (macOS never falls back to ~/Documents)' : ''}'
+            '${bucket == 'stale' ? ' stale_reason=state.json older than 3600s; LR heartbeat/catalog not refreshing it' : ''}');
+        diag.flush();
       }
     } catch (_) {
       state = null; // unreadable state: standalone check

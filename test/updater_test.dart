@@ -720,4 +720,43 @@ void main() {
       expect(clockSkewSeconds(null, server), isNull);
     });
   });
+  group('launchingRealityStatePath', () {
+    test('macOS is Application Support only, never Documents', () {
+      final (path, source) = launchingRealityStatePath(
+        isMacOS: true,
+        home: '/Users/example',
+        documentsPath: '/Users/example/Documents',
+        overrideDir: '',
+      );
+      expect(source, 'application_support');
+      expect(path,
+          '/Users/example/Library/Application Support/Launching Reality/state.json');
+      expect(path!.split('/'), isNot(contains('Documents')));
+    });
+    test('off-Mac Documents unchanged, override exclusive', () {
+      expect(
+          launchingRealityStatePath(
+            isMacOS: false,
+            home: '/home/example',
+            documentsPath: '/home/example/Documents',
+            overrideDir: '',
+          ),
+          ('/home/example/Documents/Launching Reality/state.json',
+              'documents'));
+      expect(
+          launchingRealityStatePath(
+            isMacOS: true,
+            home: '/Users/example',
+            documentsPath: null,
+            overrideDir: '/tmp/lr',
+          ),
+          ('/tmp/lr/state.json', 'override'));
+    });
+    test('age buckets name absent/stale transitions', () {
+      expect(launchingRealityAgeBucket(null), 'absent');
+      expect(launchingRealityAgeBucket(60), 'fresh');
+      expect(launchingRealityAgeBucket(3 * 3600), 'stale');
+    });
+  });
+
 }
