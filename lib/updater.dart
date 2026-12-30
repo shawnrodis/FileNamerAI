@@ -675,8 +675,13 @@ bool failedUpdateClearedByCheck({
 // ------------------------------------------- Launching Reality deferral
 //
 // Launching Reality is the fleet's one GitHub catalog poller;
-// it publishes <Documents>/Launching Reality/state.json
-// (LAUNCHING_REALITY_DIR overrides the folder) with
+// it publishes <Documents>/Launching Reality/state.json —
+// on macOS ~/Library/Application Support/Launching Reality/
+// state.json, Documents only as fallback (the lookup in
+// main.dart probes Application Support first and touches
+// Documents solely when that file is absent, since touching
+// Documents can raise a TCC prompt; LAUNCHING_REALITY_DIR
+// overrides the folder exclusively) — with
 // generated_at + catalog{last_success_at, stale_reason} +
 // apps[{id, label, update_state}] (epoch seconds; id is the
 // repo name, update_state is current|owed|unknown). While

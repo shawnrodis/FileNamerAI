@@ -2681,7 +2681,9 @@ class _HomePageState extends State<HomePage>
   }
 
   /// Launching Reality deferral for periodic checks: while
-  /// its state.json (<Documents>/Launching Reality, or
+  /// its state.json (<Documents>/Launching Reality; on
+  /// macOS ~/Library/Application Support/Launching Reality
+  /// first, Documents only as fallback; or
   /// LAUNCHING_REALITY_DIR) is fresh and this app is current
   /// or owed, Launching Reality is already polling GitHub
   /// for the fleet, so the periodic check skips GitHub and
@@ -2694,17 +2696,32 @@ class _HomePageState extends State<HomePage>
     try {
       final override =
           (Platform.environment['LAUNCHING_REALITY_DIR'] ?? '').trim();
-      final File file;
+      File? file;
       if (override.isNotEmpty) {
+        // Exclusive: no fallback past the override.
         file = override.toLowerCase().endsWith('.json')
             ? File(override)
             : File(p.join(override, 'state.json'));
       } else {
-        final docs = await getApplicationDocumentsDirectory();
-        file = File(
-            p.join(docs.path, 'Launching Reality', 'state.json'));
+        // macOS publishes under Application Support now;
+        // probe that first and only resolve/touch the
+        // Documents fallback when it has no file (touching
+        // Documents can raise a TCC prompt). Elsewhere
+        // Documents is the only location, as before.
+        final home = Platform.environment['HOME'] ?? '';
+        if (Platform.isMacOS && home.isNotEmpty) {
+          final support = File(p.join(home, 'Library',
+              'Application Support', 'Launching Reality',
+              'state.json'));
+          if (await support.exists()) file = support;
+        }
+        if (file == null) {
+          final docs = await getApplicationDocumentsDirectory();
+          file = File(
+              p.join(docs.path, 'Launching Reality', 'state.json'));
+        }
       }
-      if (await file.exists()) {
+      if (file != null && await file.exists()) {
         final decoded = jsonDecode(await file.readAsString());
         if (decoded is Map<String, dynamic>) state = decoded;
       }
