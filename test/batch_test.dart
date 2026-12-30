@@ -225,4 +225,23 @@ void main() {
         isFalse,
         reason: 'Ollama down must fail fast, not back off');
   });
+
+  group('renameBatchSummaryLine', () {
+    test('clean batch stays one short line, no breakdown', () {
+      final line = renameBatchSummaryLine(
+          renamed: 12, blockedExists: 0, blockedDuplicate: 0,
+          ioFailed: 0, skipped: 3, elapsedMs: 40);
+      expect(line,
+          'rename batch done: 12 renamed, 0 failed, 3 skipped, in 40 ms');
+    });
+    test('failures split by reason and total matches', () {
+      final line = renameBatchSummaryLine(
+          renamed: 5, blockedExists: 2, blockedDuplicate: 1,
+          ioFailed: 1, skipped: 0, elapsedMs: 99);
+      expect(line, contains('5 renamed, 4 failed'));
+      expect(line, contains('blocked_exists=2'));
+      expect(line, contains('blocked_duplicate=1'));
+      expect(line, contains('io_failed=1'));
+    });
+  });
 }

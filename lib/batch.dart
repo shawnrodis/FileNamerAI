@@ -194,3 +194,27 @@ bool isOverloadError(String status) {
       s.contains('connection reset') ||
       s.contains('connection closed');
 }
+
+/// The one rename-batch summary line for the diagnostics log.
+/// Failures split by reason — target already exists, duplicate
+/// final name blocked, rename itself failed — because the old
+/// collapsed count could not tell a safe block (nothing lost,
+/// fix the name) from a real I/O failure, and duplicate blocks
+/// had no per-item log line at all. Breakdown only when
+/// something failed, so a clean batch stays one short line.
+String renameBatchSummaryLine({
+  required int renamed,
+  required int blockedExists,
+  required int blockedDuplicate,
+  required int ioFailed,
+  required int skipped,
+  required int elapsedMs,
+}) {
+  final failed = blockedExists + blockedDuplicate + ioFailed;
+  final breakdown = failed == 0
+      ? ''
+      : ' (blocked_exists=$blockedExists '
+          'blocked_duplicate=$blockedDuplicate io_failed=$ioFailed)';
+  return 'rename batch done: $renamed renamed, $failed failed'
+      '$breakdown, $skipped skipped, in $elapsedMs ms';
+}

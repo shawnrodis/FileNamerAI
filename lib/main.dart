@@ -2448,6 +2448,9 @@ class _HomePageState extends State<HomePage>
     final sw = Stopwatch()..start();
     var renamed = 0;
     var failed = 0;
+    var blockedExists = 0;
+    var blockedDuplicate = 0;
+    var ioFailed = 0;
     var skipped = 0;
     setState(() {
       processing = true;
@@ -2496,6 +2499,7 @@ class _HomePageState extends State<HomePage>
     for (final item in toRename) {
       if (blocked.contains(item)) {
         blockedDuplicates = true;
+        blockedDuplicate++;
         failed++;
         continue;
       }
@@ -2507,6 +2511,7 @@ class _HomePageState extends State<HomePage>
             'Rename blocked: ${item.finalName} already exists — fix the Final name and try again.';
         diag.log('rename blocked, target exists: ${item.baseName} '
             '-> ${item.finalName}');
+        blockedExists++;
         failed++;
         continue;
       }
@@ -2518,6 +2523,7 @@ class _HomePageState extends State<HomePage>
       } catch (e) {
         item.status = 'Rename failed: $e';
         diag.log('rename failed: ${item.baseName} ($e) [${errorCodeOf(e)}]');
+        ioFailed++;
         failed++;
       }
     }
@@ -2527,9 +2533,13 @@ class _HomePageState extends State<HomePage>
       lastFailed = failed;
       renameDone = true;
     });
-    diag.log('rename batch done: $renamed renamed, $failed failed'
-        '${blockedDuplicates ? ' (incl. duplicate-name blocks)' : ''}, '
-        '$skipped skipped, in ${sw.elapsedMilliseconds} ms');
+    diag.log(renameBatchSummaryLine(
+        renamed: renamed,
+        blockedExists: blockedExists,
+        blockedDuplicate: blockedDuplicate,
+        ioFailed: ioFailed,
+        skipped: skipped,
+        elapsedMs: sw.elapsedMilliseconds));
     diag.flush();
     _setLog('Done: $renamed renamed • $failed failed. (Skipped: $skipped.)'
         '${blockedDuplicates ? ' Duplicate final names were blocked, not overwritten.' : ''}');
