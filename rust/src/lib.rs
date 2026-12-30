@@ -2637,11 +2637,68 @@ fn json_ptr(v: serde_json::Value) -> *mut c_char {
     string_to_ptr(v.to_string())
 }
 
+/// Free bytes available to this user on the volume holding
+/// `path`, for the pre-update disk-space log line. Windows
+/// asks GetDiskFreeSpaceExW directly (no child process, so
+/// no console flash); other platforms parse `df -kP`.
+/// None when it cannot be determined — the caller logs
+/// unknown rather than guessing.
+pub fn free_disk_bytes(path: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                dir: *const u16,
+                free_to_caller: *mut u64,
+                total: *mut u64,
+                total_free: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide()
+            .chain(std::iter::once(0)).collect();
+        let mut free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut free,
+                std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        if ok != 0 { return Some(free); }
+        return None;
+    }
+    #[cfg(not(windows))]
+    {
+        let out = std::process::Command::new("/bin/df")
+            .arg("-kP").arg(path).output().ok()?;
+        if !out.status.success() { return None; }
+        parse_df_available_kb(&String::from_utf8_lossy(&out.stdout))
+            .map(|kb| kb.saturating_mul(1024))
+    }
+}
+
+/// Available KiB from `df -kP` output (4th column of the
+/// data row). Pure.
+fn parse_df_available_kb(text: &str) -> Option<u64> {
+    let row = text.lines().nth(1)?;
+    row.split_whitespace().nth(3)?.parse().ok()
+}
+
 #[no_mangle]
 pub extern "C" fn fna_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         unsafe { let _ = CString::from_raw(ptr); }
     }
+}
+
+/// Free disk bytes for the volume holding the given path,
+/// or -1 when unknown. Pre-update diagnostics only.
+#[no_mangle]
+pub extern "C" fn fna_free_disk_bytes(path: *const c_char) -> i64 {
+    let p = cstr_to_string(path);
+    if p.is_empty() { return -1; }
+    free_disk_bytes(Path::new(&p))
+        .map(|b| b.min(i64::MAX as u64) as i64)
+        .unwrap_or(-1)
 }
 
 #[no_mangle]
@@ -2901,6 +2958,14 @@ mod tests {
     fn hidden_runner_rejects_empty_program() {
         assert!(spawn_hidden_exe("", &[]).is_err());
         assert!(spawn_hidden_exe("   ", &[]).is_err());
+    }
+
+    #[test]
+    fn df_available_parse() {
+        let text = "Filesystem 1024-blocks Used Available Capacity Mounted on\n                    /dev/disk1 1000000 400000 600000 40% /\n";
+        assert_eq!(parse_df_available_kb(text), Some(600000));
+        assert_eq!(parse_df_available_kb(""), None);
+        assert_eq!(parse_df_available_kb("header only\n"), None);
     }
 
     #[test]

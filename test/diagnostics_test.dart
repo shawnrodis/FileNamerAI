@@ -294,6 +294,62 @@ void main() {
     });
   });
 
+  group('health summary + stall watchdog', () {
+    test('health line carries version/build/os/uptime/update', () {
+      final line = healthSummaryLine(
+        appName: 'FileNamerAI',
+        version: '1.4.13',
+        build: 'abc123',
+        os: 'windows 10.0',
+        uptime: const Duration(minutes: 90),
+        updateStatus: 'Up to date (v1.4.13).',
+      );
+      expect(line, startsWith('health: app=FileNamerAI '));
+      expect(line, contains('version=1.4.13'));
+      expect(line, contains('build=abc123'));
+      expect(line, contains('os=windows 10.0'));
+      expect(line, contains('uptime=1.5h'));
+      expect(line, contains('update=Up to date'));
+      expect(line.contains('\n'), isFalse);
+    });
+    test('copy text leads with the health line, cap holds', () {
+      final text = buildCopyLogText('one\ntwo\n',
+          now: DateTime(2026, 12, 30), healthLine: 'health: x');
+      expect(text.split('\n').first, 'health: x');
+      final big = buildCopyLogText('x' * 100000,
+          now: DateTime(2026, 12, 30), healthLine: 'health: x');
+      expect(big.length, lessThanOrEqualTo(copyLogMaxChars));
+      expect(big.split('\n').first, 'health: x');
+    });
+    test('send log leads its log block with the health line', () {
+      final url = buildSendLogIssueUrl(
+        repo: 'shawnrodis/Example',
+        appName: 'Example',
+        version: '1.2.3',
+        os: 'windows',
+        logText: 'a log line',
+        healthLine: 'health: app=Example version=1.2.3',
+      );
+      expect(Uri.decodeQueryComponent(url),
+          contains('```\nhealth: app=Example'));
+    });
+    test('stall over 2s logs once, deduped 60s', () {
+      final w = UiStallWatchdog();
+      final t0 = DateTime(2026, 12, 30, 12);
+      expect(w.allow(const Duration(seconds: 2), t0), isFalse);
+      expect(
+          w.allow(const Duration(milliseconds: 2500), t0), isTrue);
+      expect(
+          w.allow(const Duration(seconds: 5),
+              t0.add(const Duration(seconds: 10))),
+          isFalse);
+      expect(
+          w.allow(const Duration(seconds: 5),
+              t0.add(const Duration(seconds: 61))),
+          isTrue);
+    });
+  });
+
   group('sanitizeSpawnArgs', () {
     test('strips URL query, redacts paths and tokens', () {
       final out = sanitizeSpawnArgs([

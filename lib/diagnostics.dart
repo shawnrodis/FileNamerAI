@@ -110,6 +110,65 @@ String formatLogLine(DateTime when, String message) {
 }
 
 
+/// One-line health summary placed FIRST in every copied or
+/// shared log (Copy log, Send log, diagnostics export, crash
+/// report), so whoever reads it knows the exact build, OS,
+/// session age, and update state before any log line. Pure:
+/// fields are flattened to one line and capped, missing
+/// values say unknown instead of guessing.
+String healthSummaryLine({
+  required String appName,
+  required String version,
+  required String build,
+  required String os,
+  required Duration uptime,
+  required String updateStatus,
+}) {
+  String clean(String v, int max) {
+    var s = v.replaceAll(_flatNewlines, ' ').trim();
+    if (s.isEmpty) s = 'unknown';
+    return s.length > max ? '${s.substring(0, max - 1)}…' : s;
+  }
+
+  final secs = uptime.inSeconds < 0 ? 0 : uptime.inSeconds;
+  final up = secs < 120
+      ? '${secs}s'
+      : secs < 7200
+          ? '${secs ~/ 60}m'
+          : '${(secs / 3600).toStringAsFixed(1)}h';
+  return 'health: app=${clean(appName, 40)} '
+      'version=${clean(version, 24)} '
+      'build=${clean(build, 64)} '
+      'os=${clean(os, 80)} uptime=$up '
+      'update=${clean(updateStatus, 120)}';
+}
+
+/// UI freeze watchdog decision: a frame stall over
+/// [threshold] logs once, repeats inside [dedupeWindow] are
+/// suppressed (one freeze can deliver a burst of long
+/// frames). Pure, clock injectable.
+class UiStallWatchdog {
+  UiStallWatchdog({
+    this.threshold = const Duration(seconds: 2),
+    this.dedupeWindow = const Duration(seconds: 60),
+  });
+  final Duration threshold;
+  final Duration dedupeWindow;
+  DateTime? _lastLoggedAt;
+  int suppressed = 0;
+
+  bool allow(Duration stall, DateTime now) {
+    if (stall <= threshold) return false;
+    if (_lastLoggedAt != null &&
+        now.difference(_lastLoggedAt!) < dedupeWindow) {
+      suppressed++;
+      return false;
+    }
+    _lastLoggedAt = now;
+    return true;
+  }
+}
+
 /// Strip personal identifiers from a log/crash line: profile and
 /// home folder paths, usernames in path position, and UNC host
 /// names. App paths and file basenames stay — they are the
@@ -191,6 +250,7 @@ File? writeCrashReport({
   required Object error,
   StackTrace? stack,
   String logTail = '',
+  String healthLine = '',
   DateTime? now,
 }) {
   try {
@@ -215,6 +275,9 @@ File? writeCrashReport({
         ? logTail.substring(logTail.length - 32768)
         : logTail;
     final body = StringBuffer()
+      ..writeln(healthLine.isEmpty
+          ? '$appName crash report'
+          : healthLine)
       ..writeln('$appName crash report')
       ..writeln('time: ${when.toIso8601String()}')
       ..writeln('version: $version')
@@ -257,6 +320,7 @@ File? writeDiagnosticsExport({
   required String version,
   required String reason,
   String logText = '',
+  String healthLine = '',
   DateTime? now,
 }) {
   try {
@@ -281,6 +345,9 @@ File? writeDiagnosticsExport({
         ? logText.substring(logText.length - 262144)
         : logText;
     final body = StringBuffer()
+      ..writeln(healthLine.isEmpty
+          ? '$appName diagnostics export'
+          : healthLine)
       ..writeln('$appName diagnostics export')
       ..writeln('time: ${when.toIso8601String()}')
       ..writeln('reason: $reason')
@@ -329,7 +396,8 @@ const int copyLogMaxChars = 24000;
 /// token-shaped strings). Copying the whole ~1 MB log put the
 /// newest lines at the tail, where paste targets truncate, so
 /// pastes showed the oldest head instead. Pure.
-String buildCopyLogText(String logText, {DateTime? now}) {
+String buildCopyLogText(String logText,
+    {DateTime? now, String healthLine = ''}) {
   final sanitized = redactForIssue(redactSensitive(logText));
   var lines = sanitized.split('\n');
   // A trailing newline is not an extra empty line.
@@ -338,13 +406,16 @@ String buildCopyLogText(String logText, {DateTime? now}) {
   }
   if (lines.isEmpty) return '';
   final total = lines.length;
+  final health = healthLine.trim();
   String header(int kept) =>
+      '${health.isEmpty ? '' : '$health\n'}'
       'File Namer AI diagnostics (copied '
       '${(now ?? DateTime.now()).toIso8601String()}, '
       'newest $kept of $total lines)';
-  // Budget for body lines: cap minus header and its newline.
-  // Header length varies only with the kept count's digits;
-  // reserve for the widest count so the cap always holds.
+  // Budget for body lines: cap minus header (health line
+  // included) and its newline. Header length varies only
+  // with the kept count's digits; reserve for the widest
+  // count so the cap always holds.
   final budget = copyLogMaxChars - header(total).length - 1;
   var start = total;
   var chars = 0;
@@ -520,7 +591,8 @@ class DiagnosticsLog {
 
   /// Newest ~24,000 characters for Copy log (see
   /// [buildCopyLogText]). '' when there is nothing yet.
-  String copyText({DateTime? now}) => buildCopyLogText(readAll(), now: now);
+  String copyText({DateTime? now, String healthLine = ''}) =>
+      buildCopyLogText(readAll(), now: now, healthLine: healthLine);
 
   /// Whole current log (buffer flushed first).
   /// Returns '' when there is nothing yet. Never throws.
@@ -755,6 +827,7 @@ String buildSendLogIssueUrl({
   required String version,
   required String os,
   required String logText,
+  String healthLine = '',
 }) {
   final redacted = redactForIssue(logText);
   final lines = redacted.split('\n');
@@ -774,7 +847,8 @@ String buildSendLogIssueUrl({
         'Diagnostics log$note, redacted and truncated to fit '
         'this form. Please review it before submitting and '
         'delete anything you do not want to share.\n\n'
-        '```\n$tail\n```\n';
+        '```\n${healthLine.trim().isEmpty ? '' : '${healthLine.trim()}\n'}'
+        '$tail\n```\n';
     final url = 'https://github.com/$repo/issues/new'
         '?title=${Uri.encodeQueryComponent(title)}'
         '&body=${Uri.encodeQueryComponent(body)}';

@@ -694,4 +694,30 @@ void main() {
     });
   });
 
+  group('pre-update disk + clock skew', () {
+    test('needed space is 3x asset plus headroom', () {
+      expect(updateDiskNeededBytes(0), 128 * 1024 * 1024);
+      expect(updateDiskNeededBytes(10000000),
+          30000000 + 128 * 1024 * 1024);
+      expect(updateDiskNeededBytes(-5), 128 * 1024 * 1024);
+    });
+    test('sufficiency needs known free space', () {
+      expect(diskSpaceSufficient(null, 1), isFalse);
+      expect(diskSpaceSufficient(100, 100), isTrue);
+      expect(diskSpaceSufficient(99, 100), isFalse);
+    });
+    test('skew warns only past 5 minutes', () {
+      final server = DateTime.utc(2026, 12, 30, 12);
+      expect(clockSkewSeconds(server, server), 0);
+      expect(
+          clockSkewSeconds(
+              server.add(const Duration(minutes: 5)), server),
+          300);
+      expect(clockSkewWarns(300), isFalse);
+      expect(clockSkewWarns(301), isTrue);
+      expect(clockSkewWarns(-301), isTrue);
+      expect(clockSkewWarns(null), isFalse);
+      expect(clockSkewSeconds(null, server), isNull);
+    });
+  });
 }

@@ -55,6 +55,8 @@ typedef _FnaTwoStringVoidDart = void Function(
     ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
 typedef _FnaMenuNative = ffi.Int32 Function();
 typedef _FnaMenuDart = int Function();
+typedef _FnaFreeDiskNative = ffi.Int64 Function(ffi.Pointer<Utf8>);
+typedef _FnaFreeDiskDart = int Function(ffi.Pointer<Utf8>);
 
 class RustBridge {
   static ffi.DynamicLibrary? _lib;
@@ -283,6 +285,25 @@ class RustBridge {
       return _readAndFree(lib, fn());
     } catch (_) {
       return '';
+    }
+  }
+
+  /// Free bytes on the volume holding [path] (pre-update
+  /// disk-space log), or null when unknown / core missing.
+  static int? freeDiskBytes(String path) {
+    try {
+      final lib = _open();
+      final fn = lib.lookupFunction<_FnaFreeDiskNative,
+          _FnaFreeDiskDart>('fna_free_disk_bytes');
+      final ptr = path.toNativeUtf8();
+      try {
+        final v = fn(ptr);
+        return v < 0 ? null : v;
+      } finally {
+        malloc.free(ptr);
+      }
+    } catch (_) {
+      return null;
     }
   }
 

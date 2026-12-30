@@ -845,3 +845,45 @@ String _normalizeAppKey(dynamic value) =>
       generatedAgeSeconds: generatedAge,
       catalogAgeSeconds: catalogAge);
 }
+
+// ------------------------------------------- pre-update checks
+//
+// Before an update downloads, the log records free disk
+// space (warn when it looks insufficient for the download,
+// staging, backup, and install) and, from the GitHub check
+// response, clock skew against the server Date header
+// (warn past 5 minutes — a skewed clock breaks TLS and
+// freshness checks in ways that look like network faults).
+// Both are logging only: neither blocks the update, whose
+// existing download/verify failure handling still decides.
+
+/// Free space an update wants on the download/install
+/// volume: the asset three times over (download, staged
+/// copy, rollback backup) plus headroom for the unpacked
+/// install. An unknown asset size still wants the headroom.
+int updateDiskNeededBytes(int assetSizeBytes) {
+  final asset = assetSizeBytes < 0 ? 0 : assetSizeBytes;
+  return asset * 3 + 128 * 1024 * 1024;
+}
+
+/// True when [freeBytes] covers [neededBytes]. Unknown free
+/// space (null/negative) is not sufficient-or-not; callers
+/// log it as unknown instead of warning.
+bool diskSpaceSufficient(int? freeBytes, int neededBytes) =>
+    freeBytes != null && freeBytes >= neededBytes;
+
+/// Clock skew warning threshold: strictly over 5 minutes
+/// between the local clock and GitHub's Date header.
+const Duration clockSkewWarnThreshold = Duration(minutes: 5);
+
+/// Signed skew in seconds (local minus server), or null
+/// when either side is missing. Pure.
+int? clockSkewSeconds(DateTime? localUtc, DateTime? serverUtc) {
+  if (localUtc == null || serverUtc == null) return null;
+  return localUtc.toUtc().difference(serverUtc.toUtc()).inSeconds;
+}
+
+/// True when [skewSeconds] is past the warn threshold.
+bool clockSkewWarns(int? skewSeconds) =>
+    skewSeconds != null &&
+    skewSeconds.abs() > clockSkewWarnThreshold.inSeconds;

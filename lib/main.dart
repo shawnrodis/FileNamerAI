@@ -67,6 +67,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -474,6 +475,54 @@ Future<void> saveSettings(Settings s) async {
 
 final DiagnosticsLog diag = DiagnosticsLog();
 
+/// Process start, for the health line's uptime.
+final DateTime _processStart = DateTime.now();
+
+/// Last update status the UI showed, mirrored for crash
+/// reports (written outside the widget tree).
+String _lastUpdateStatus = 'not checked';
+
+String? _buildStampCache;
+
+/// Build stamp of this install: version.txt beside the exe
+/// on Windows (version, compile time, CI commit), the
+/// bundle's build-stamp.txt on macOS. 'unknown' for a dev
+/// build with neither. Cached; never throws.
+String _buildStamp() {
+  final cached = _buildStampCache;
+  if (cached != null) return cached;
+  var stamp = 'unknown';
+  try {
+    final exeDir = p.dirname(Platform.resolvedExecutable);
+    final candidates = [
+      File(p.join(exeDir, 'version.txt')),
+      File(p.join(exeDir, '..', 'Resources', 'build-stamp.txt')),
+    ];
+    for (final f in candidates) {
+      if (f.existsSync()) {
+        final text = f.readAsStringSync().trim();
+        if (text.isNotEmpty) {
+          stamp = text;
+          break;
+        }
+      }
+    }
+  } catch (_) {}
+  return _buildStampCache = stamp;
+}
+
+/// The one-line health summary that leads every copied or
+/// shared log (see healthSummaryLine in diagnostics.dart).
+String _healthLine(String updateStatus) => healthSummaryLine(
+      appName: 'FileNamerAI',
+      version: appVersion,
+      build: _buildStamp(),
+      os: '${Platform.operatingSystem} '
+          '${Platform.operatingSystemVersion}',
+      uptime: DateTime.now().difference(_processStart),
+      updateStatus: updateStatus,
+    );
+
 /// Real Downloads folder: Rust core resolves the Windows
 /// Known Folder (SHGetKnownFolderPath, no process spawn);
 /// Dart fallback is ~/Downloads. The old Dart `reg query`
@@ -592,6 +641,7 @@ void _reportCrash(String kind, Object error, StackTrace? stack) {
       dir: _downloadsDir(),
       appName: 'FileNamerAI',
       version: appVersion,
+      healthLine: _healthLine(_lastUpdateStatus),
       kind: kind,
       error: error,
       stack: stack,
@@ -1443,6 +1493,79 @@ class _HomePageState extends State<HomePage>
   String _diagStatus = '';
   final DateTime _sessionStart = DateTime.now();
   bool _sessionEndLogged = false;
+  final UiStallWatchdog _stallWatchdog = UiStallWatchdog();
+  bool _clockSkewLogged = false;
+
+  /// UI freeze watchdog: Flutter frame timings; a frame
+  /// stall over 2s logs once (repeats deduped for 60s), so
+  /// a freeze leaves evidence without flooding the log.
+  void _onFrameTimings(List<ui.FrameTiming> timings) {
+    for (final t in timings) {
+      if (_stallWatchdog.allow(t.totalSpan, DateTime.now())) {
+        diag.log('ui freeze watchdog: frame stall '
+            '${t.totalSpan.inMilliseconds}ms (>2000ms, '
+            'build=${t.buildDuration.inMilliseconds}ms '
+            'raster=${t.rasterDuration.inMilliseconds}ms); '
+            'logged once, repeats deduped 60s');
+        diag.flush();
+      }
+    }
+  }
+
+  /// Clock skew vs GitHub's Date header, checked on every
+  /// update-check response: over 5 minutes logs one warning
+  /// per session. Logging only — the update proceeds.
+  void _logClockSkew(String? dateHeader) {
+    if (_clockSkewLogged || dateHeader == null) return;
+    try {
+      final server = HttpDate.parse(dateHeader);
+      final skew =
+          clockSkewSeconds(DateTime.now().toUtc(), server);
+      if (clockSkewWarns(skew)) {
+        _clockSkewLogged = true;
+        diag.log('clock skew warning: local clock differs '
+            'from GitHub Date by ${skew}s (>300s); logging '
+            'only, update continues');
+        diag.flush();
+      }
+    } catch (_) {}
+  }
+
+  /// Free disk space before an update download, on the
+  /// update-cache volume (and the install volume when it
+  /// differs). Warns when it looks insufficient for the
+  /// download/staging/backup/install; logging only — the
+  /// download's own failure handling still decides.
+  void _logFreeDiskBeforeUpdate(int assetSizeBytes) {
+    try {
+      final needed = updateDiskNeededBytes(assetSizeBytes);
+      final cache = updateCacheDir();
+      try {
+        cache.createSync(recursive: true);
+      } catch (_) {}
+      final freeCache = RustBridge.freeDiskBytes(cache.path);
+      final installDir = p.dirname(Platform.resolvedExecutable);
+      final sameVolume = Platform.isWindows
+          ? cache.path.toLowerCase().startsWith(
+              installDir.substring(0, 2).toLowerCase())
+          : true;
+      final freeInstall =
+          sameVolume ? null : RustBridge.freeDiskBytes(installDir);
+      String fmt(int? v) => v == null
+          ? 'unknown'
+          : '${(v / (1024 * 1024)).toStringAsFixed(0)}MiB';
+      final insufficient =
+          (freeCache != null && !diskSpaceSufficient(freeCache, needed)) ||
+              (freeInstall != null &&
+                  !diskSpaceSufficient(freeInstall, needed));
+      diag.log('update pre-check: free disk cache=${fmt(freeCache)}'
+          '${sameVolume ? '' : ' install=${fmt(freeInstall)}'} '
+          'needed~=${fmt(needed)} '
+          'asset=${fmt(assetSizeBytes)}'
+          '${insufficient ? ' WARNING insufficient free disk space for update; logging only, update continues' : ''}');
+      diag.flush();
+    } catch (_) {}
+  }
 
   /// One session-end line with reason + duration, whichever
   /// exit path fires first (dispose, detached, update exit).
@@ -1535,6 +1658,7 @@ class _HomePageState extends State<HomePage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    SchedulerBinding.instance.addTimingsCallback(_onFrameTimings);
     _tabs = TabController(length: 2, vsync: this);
     _tabs.addListener(
         () => _onTabChanged(const ['Rename', 'Settings']));
@@ -2481,6 +2605,7 @@ class _HomePageState extends State<HomePage>
           headers: headers,
         )
         .timeout(const Duration(seconds: 15));
+    _logClockSkew(resp.headers['date']);
     if (resp.statusCode == 304) return null;
     if (isRateLimitResponse(
       statusCode: resp.statusCode,
@@ -2667,6 +2792,7 @@ class _HomePageState extends State<HomePage>
     _heartbeatTimer?.cancel();
     _heartbeatTimer = Timer.periodic(const Duration(minutes: 10), (_) {
       if (!mounted) return;
+      _lastUpdateStatus = updateStatus;
       diag.log('heartbeat uptime='
           '${DateTime.now().difference(_sessionStart).inMinutes}m '
           'busy=$_updateBusy checking=$updateChecking '
@@ -3103,6 +3229,7 @@ class _HomePageState extends State<HomePage>
           manual: !auto);
       return;
     }
+    _logFreeDiskBeforeUpdate(updateAssetSize);
     setState(() {
       updateDownloading = true;
       updateProgress = 0;
@@ -3616,12 +3743,14 @@ class _HomePageState extends State<HomePage>
   /// failure and missing/quarantine-suspected files.
   File? _exportDiagnosticsToDownloads(String reason) {
     diag.flush();
+    _lastUpdateStatus = updateStatus;
     final file = writeDiagnosticsExport(
       dir: _downloadsDir(),
       appName: 'FileNamerAI',
       version: appVersion,
       reason: reason,
       logText: diag.readAll(),
+      healthLine: _healthLine(updateStatus),
     );
     diag.log(file != null
         ? 'diagnostics export written to '
@@ -3643,7 +3772,8 @@ class _HomePageState extends State<HomePage>
   Future<void> _copyDiagnosticsLog() async {
     _logAction('copy-log', 'hit');
     try {
-      final text = diag.copyText();
+      _lastUpdateStatus = updateStatus;
+      final text = diag.copyText(healthLine: _healthLine(updateStatus));
       if (text.isEmpty) {
         setState(() => _diagStatus = 'Log is empty — nothing to copy yet.');
         return;
@@ -3674,12 +3804,14 @@ class _HomePageState extends State<HomePage>
   Future<void> _sendDiagnosticsLog() async {
     _logAction('send-log', 'hit');
     try {
+      _lastUpdateStatus = updateStatus;
       final url = buildSendLogIssueUrl(
         repo: 'shawnrodis/FileNamerAI',
         appName: 'File Namer AI',
         version: appVersion,
         os: Platform.operatingSystem,
         logText: redactSensitive(diag.readAll()),
+        healthLine: _healthLine(updateStatus),
       );
       await _openUrl(url);
       diag.log('send log: opened prefilled GitHub issue');
@@ -3781,6 +3913,7 @@ class _HomePageState extends State<HomePage>
 
   @override
   void dispose() {
+    SchedulerBinding.instance.removeTimingsCallback(_onFrameTimings);
     WidgetsBinding.instance.removeObserver(this);
     _logSessionEnd('dispose');
     diag.flush();
