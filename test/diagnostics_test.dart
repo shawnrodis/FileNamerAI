@@ -308,7 +308,7 @@ void main() {
       expect(line, contains('version=1.4.13'));
       expect(line, contains('build=abc123'));
       expect(line, contains('os=windows 10.0'));
-      expect(line, contains('uptime=1.5h'));
+      expect(line, contains('uptime=90m'));
       expect(line, contains('update=Up to date'));
       expect(line.contains('\n'), isFalse);
     });
