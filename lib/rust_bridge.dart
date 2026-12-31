@@ -129,6 +129,35 @@ class RustBridge {
     }
   }
 
+  /// Delta update planning/reconstruction in the Rust core
+  /// (patched 2026-12-31). Both return {ok: false, error}
+  /// on any failure; the caller falls back to full download.
+  static Future<Map<String, dynamic>> deltaPlan(
+      Map<String, dynamic> input) async {
+    final json = await Isolate.run(
+        () => _jsonCallIsolate(('fna_delta_plan', jsonEncode(input))));
+    return _decode(json);
+  }
+
+  static Future<Map<String, dynamic>> applyDelta(
+      Map<String, dynamic> input) async {
+    final json = await Isolate.run(
+        () => _jsonCallIsolate(('fna_apply_delta', jsonEncode(input))));
+    return _decode(json);
+  }
+
+  static String _jsonCallIsolate((String, String) args) {
+    final lib = _open();
+    final fn =
+        lib.lookupFunction<_FnaStringNative, _FnaStringDart>(args.$1);
+    final ptr = args.$2.toNativeUtf8();
+    try {
+      return _readAndFree(lib, fn(ptr));
+    } finally {
+      malloc.free(ptr);
+    }
+  }
+
   static Future<List<String>> checkModels(String ollamaUrl) async {
     final json = await Isolate.run(() => _checkModelsIsolate(ollamaUrl));
     final result = _decode(json);

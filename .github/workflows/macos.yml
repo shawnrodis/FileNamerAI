@@ -45,6 +45,12 @@ on:
         required: true
         type: string
 
+  # Weekly cold build: same steps with the caches skipped,
+  # so a stale-toolchain or cache-poisoned build cannot hide
+  # behind a warm cache. Builds an artifact only.
+  schedule:
+    - cron: "17 6 * * 1"
+
 permissions:
   contents: write # gh release upload
 
@@ -59,6 +65,37 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+      # Exact-key caches only (patched 2026-12-31): OS/arch/
+      # toolchain/target + lockfile/workflow hash (the
+      # workflow hash covers the Xcode selection), and no
+      # partial restore-keys for compiled artifacts. The
+      # weekly schedule run skips both caches as the
+      # cold-build baseline.
+      - name: Cache Rust build (exact key)
+        id: cache-rust
+        if: github.event_name != 'schedule'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-stable-aarch64+x86_64-apple-darwin-${{ hashFiles('rust/Cargo.lock', '.github/workflows/macos.yml') }}
+      - name: Cache Flutter pub packages (exact key)
+        id: cache-pub
+        if: github.event_name != 'schedule'
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-flutter-stable-${{ hashFiles('pubspec.yaml', '.github/workflows/macos.yml') }}
+      - name: Log cache state and start build clock
+        run: |
+          echo "BUILD_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          echo "ci-cache: event=${{ github.event_name }} rust_hit=${{ steps.cache-rust.outputs.cache-hit }} rust_key=${{ runner.os }}-${{ runner.arch }}-rust-stable-aarch64+x86_64-apple-darwin-${{ hashFiles('rust/Cargo.lock', '.github/workflows/macos.yml') }}"
+          echo "ci-cache: pub_hit=${{ steps.cache-pub.outputs.cache-hit }} pub_key=${{ runner.os }}-${{ runner.arch }}-flutter-stable-${{ hashFiles('pubspec.yaml', '.github/workflows/macos.yml') }}"
+          flutter --version | head -1
+          rustc --version
+          xcodebuild -version | head -2
       - name: Build universal Rust core dylib
         run: |
           cargo build --release --manifest-path rust/Cargo.toml --target aarch64-apple-darwin
@@ -238,7 +275,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.release_tag }}
+          EVENT: ${{ github.event_name }}
         run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^version: \([^+]*\).*/\1/p' pubspec.yaml | head -1)
+          if [ "$EVENT" = "schedule" ]; then TAG="v$VERSION"; fi
+          # Fail closed: the DMG must be the version the
+          # release tag names (patched 2026-12-31).
+          if [ "${TAG#v}" != "$VERSION" ]; then
+            echo "release tag $TAG != pubspec version $VERSION"
+            exit 1
+          fi
           DMG="FileNamerAI-v${TAG#v}.dmg"
           rm -rf dmgroot
           mkdir dmgroot
@@ -246,4 +293,22 @@ jobs:
           ln -s /Applications dmgroot/Applications
           hdiutil create -volname "File Namer AI" -srcfolder dmgroot -ov -format UDZO "$DMG"
           ls -la "$DMG"
-          gh release upload "$TAG" "$DMG" --clobber
+          test -s "$DMG"
+          SHA=$(shasum -a 256 "$DMG" | cut -d' ' -f1)
+          SIZE=$(stat -f%z "$DMG")
+          ELAPSED=$(( $(date +%s) - BUILD_START_EPOCH ))
+          echo "ci-verify: version=$VERSION asset=$DMG bytes=$SIZE sha256=$SHA build_duration_s=$ELAPSED rust_cache_hit=${{ steps.cache-rust.outputs.cache-hit }} pub_cache_hit=${{ steps.cache-pub.outputs.cache-hit }}"
+          # Delta manifest + delta against the currently
+          # published DMG; the producer merges the Windows
+          # entry already on the release.
+          python3 -m venv /tmp/delta-venv
+          /tmp/delta-venv/bin/pip install --quiet bsdiff4
+          /tmp/delta-venv/bin/python tools/make_delta.py --app filenamerai --version "$VERSION" --platform macos --asset "$DMG" --out-dir delta-out --repo shawnrodis/FileNamerAI --previous-pattern 'FileNamerAI-v*.dmg'
+          if [ "$EVENT" = "schedule" ]; then
+            echo "cold-build schedule run: not uploading to the release"
+            exit 0
+          fi
+          gh release upload "$TAG" "$DMG" delta-out/delta-manifest.json --clobber
+          for d in delta-out/*.delta; do
+            [ -e "$d" ] && gh release upload "$TAG" "$d" --clobber
+          done

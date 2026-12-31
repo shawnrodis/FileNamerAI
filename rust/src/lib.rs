@@ -10,6 +10,8 @@
 //! document extraction, Ollama naming guards, model pull, menu
 //! registration, and batch collision resolution.
 
+mod delta;
+
 use chrono::{Datelike, Timelike};
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString};
@@ -2934,6 +2936,108 @@ fn foreground_fullscreen() -> bool {
 
 #[cfg(not(windows))]
 fn foreground_fullscreen() -> bool { false }
+
+
+// ---- Delta updates (patched 2026-12-31) ----
+// Dart downloads the manifest/delta; planning (hashing the
+// cached previous installer) and reconstruction live here.
+// Any failure returns ok:false and Dart falls back to the
+// full download; nothing partial is ever staged.
+
+fn delta_plan_value(v: &serde_json::Value) -> serde_json::Value {
+    let get = |k: &str| {
+        v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+    };
+    let manifest = v.get("manifest").cloned().unwrap_or_default();
+    match delta::plan(
+        &manifest,
+        &get("app"),
+        &get("version"),
+        &get("platform"),
+        &get("asset_name"),
+        &get("full_sha256"),
+        v.get("full_size").and_then(|x| x.as_u64()).unwrap_or(0),
+        std::path::Path::new(&get("cache_dir")),
+        &get("cache_prefix"),
+    ) {
+        Ok(plan) => serde_json::json!({
+            "ok": true,
+            "from_path": plan.from_path.to_string_lossy(),
+            "from_sha256": plan.from_sha256,
+            "delta_asset": plan.delta_asset,
+            "delta_sha256": plan.delta_sha256,
+            "delta_size": plan.delta_size,
+        }),
+        Err(e) => serde_json::json!({ "ok": false, "error": e }),
+    }
+}
+
+fn delta_apply_value(v: &serde_json::Value) -> serde_json::Value {
+    let get = |k: &str| {
+        v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+    };
+    let fail = |e: String| serde_json::json!({ "ok": false, "error": e });
+    let plan = delta::DeltaPlan {
+        from_path: PathBuf::from(get("from_path")),
+        from_sha256: get("from_sha256"),
+        delta_asset: get("delta_asset"),
+        delta_sha256: get("delta_sha256"),
+        delta_size: v.get("delta_size")
+            .and_then(|x| x.as_u64()).unwrap_or(0),
+    };
+    let from_bytes = match std::fs::read(&plan.from_path) {
+        Ok(b) => b,
+        Err(e) => return fail(format!("cached installer unreadable: {e}")),
+    };
+    let delta_bytes = match std::fs::read(get("delta_path")) {
+        Ok(b) => b,
+        Err(e) => return fail(format!("delta unreadable: {e}")),
+    };
+    let bytes = match delta::reconstruct(
+        &from_bytes,
+        &delta_bytes,
+        &plan,
+        &get("full_sha256"),
+        v.get("full_size").and_then(|x| x.as_u64()).unwrap_or(0),
+    ) {
+        Ok(b) => b,
+        Err(e) => return fail(e),
+    };
+    // Stage via .part + rename; out_path may be the cached
+    // installer itself (same-version patch), whose bytes are
+    // already in memory, and a failed write leaves it intact.
+    let out = PathBuf::from(get("out_path"));
+    let part = out.with_extension("part");
+    if let Err(e) = std::fs::write(&part, &bytes) {
+        return fail(format!("reconstructed write failed: {e}"));
+    }
+    // Windows rename cannot replace an existing file.
+    let _ = std::fs::remove_file(&out);
+    if let Err(e) = std::fs::rename(&part, &out) {
+        return fail(format!("reconstructed rename failed: {e}"));
+    }
+    serde_json::json!({ "ok": true, "bytes": bytes.len() })
+}
+
+#[no_mangle]
+pub extern "C" fn fna_delta_plan(input: *const c_char) -> *mut c_char {
+    let text = cstr_to_string(input);
+    ffi_guard("fna_delta_plan", move || {
+        let v = serde_json::from_str::<serde_json::Value>(&text)
+            .unwrap_or_default();
+        delta_plan_value(&v)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn fna_apply_delta(input: *const c_char) -> *mut c_char {
+    let text = cstr_to_string(input);
+    ffi_guard("fna_apply_delta", move || {
+        let v = serde_json::from_str::<serde_json::Value>(&text)
+            .unwrap_or_default();
+        delta_apply_value(&v)
+    })
+}
 
 #[no_mangle]
 pub extern "C" fn fna_foreground_fullscreen() -> i32 {

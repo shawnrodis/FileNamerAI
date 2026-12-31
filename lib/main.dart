@@ -3228,6 +3228,104 @@ class _HomePageState extends State<HomePage>
     setState(() => updateChecking = false);
   }
 
+/// One bounded delta attempt (patched 2026-12-31): fetch
+  /// the release manifest, let the Rust core match the
+  /// cached previous installer/DMG by hash, download only
+  /// the delta, and reconstruct into [dest]. True when the
+  /// reconstructed file also passes _verifyFile; false with
+  /// the fallback reason logged — the caller then downloads
+  /// in full. Never throws.
+  Future<bool> _tryDeltaDownload(File dest) async {
+    try {
+      const prefix =
+          'https://github.com/shawnrodis/FileNamerAI/releases/download/';
+      if (!updateAssetUrl.startsWith(prefix)) {
+        throw StateError('installer URL is not this repo\'s release');
+      }
+      final base =
+          updateAssetUrl.substring(0, updateAssetUrl.lastIndexOf('/'));
+      final fullSha = updateAssetDigest.startsWith('sha256:')
+          ? updateAssetDigest.substring(7)
+          : '';
+      final resp = await http
+          .get(Uri.parse('$base/delta-manifest.json'),
+              headers: {'User-Agent': 'FileNamerAI'})
+          .timeout(const Duration(seconds: 30));
+      if (resp.statusCode != 200) {
+        throw StateError('manifest HTTP ${resp.statusCode}');
+      }
+      if (resp.bodyBytes.length > 1024 * 1024) {
+        throw StateError('manifest over 1 MB');
+      }
+      final manifest = jsonDecode(resp.body);
+      if (manifest is! Map<String, dynamic>) {
+        throw StateError('manifest is not a JSON object');
+      }
+      final plan = await RustBridge.deltaPlan({
+        'manifest': manifest,
+        'app': 'filenamerai',
+        'version': updateTag ?? '',
+        'platform': Platform.isMacOS ? 'macos' : 'windows',
+        'asset_name': updateAssetName,
+        'full_sha256': fullSha,
+        'full_size': updateAssetSize,
+        'cache_dir': dest.parent.path,
+        'cache_prefix': 'FileNamerAI-',
+      });
+      if (plan['ok'] != true) {
+        throw StateError((plan['error'] ?? 'no delta plan').toString());
+      }
+      final deltaAsset = (plan['delta_asset'] ?? '').toString();
+      final deltaSize = (plan['delta_size'] as int?) ?? 0;
+      final deltaFile = File(p.join(dest.parent.path, deltaAsset));
+      final dresp = await http
+          .get(Uri.parse('$base/$deltaAsset'),
+              headers: {'User-Agent': 'FileNamerAI'})
+          .timeout(const Duration(seconds: 60));
+      if (dresp.statusCode != 200) {
+        throw StateError('delta HTTP ${dresp.statusCode}');
+      }
+      if (dresp.bodyBytes.length != deltaSize) {
+        throw StateError(
+            'delta size ${dresp.bodyBytes.length} != $deltaSize');
+      }
+      await deltaFile.writeAsBytes(dresp.bodyBytes, flush: true);
+      final applied = await RustBridge.applyDelta({
+        'from_path': plan['from_path'],
+        'delta_path': deltaFile.path,
+        'out_path': dest.path,
+        'from_sha256': plan['from_sha256'],
+        'delta_asset': deltaAsset,
+        'delta_sha256': plan['delta_sha256'],
+        'delta_size': deltaSize,
+        'full_sha256': fullSha,
+        'full_size': updateAssetSize,
+      });
+      try {
+        await deltaFile.delete();
+      } catch (_) {}
+      if (applied['ok'] != true) {
+        throw StateError(
+            (applied['error'] ?? 'delta apply failed').toString());
+      }
+      if (!await _verifyFile(dest)) {
+        throw StateError('reconstructed file failed re-verify');
+      }
+      diag.log('delta: path=delta asset=$updateAssetName '
+          'delta_bytes=$deltaSize full_bytes=$updateAssetSize '
+          'saved_bytes=${updateAssetSize - deltaSize} '
+          'from_sha256=${(plan['from_sha256'] ?? '').toString().substring(0, 12)}');
+      diag.flush();
+      return true;
+    } catch (e) {
+      final reason = e is StateError ? e.message : '$e';
+      diag.log('delta: path=full fallback_reason='
+          '${reason.length > 160 ? reason.substring(0, 160) : reason}');
+      diag.flush();
+      return false;
+    }
+  }
+
   Future<void> _downloadAndInstallUpdate({bool auto = true}) async {
     if (updateAssetUrl.isEmpty || updateAssetName.isEmpty) {
       _unlockUpdater('no update asset recorded');
@@ -3271,7 +3369,7 @@ class _HomePageState extends State<HomePage>
           await dest.length() == updateAssetSize &&
           await _verifyFile(dest)) {
         diag.log('update: reusing verified $updateAssetName');
-      } else {
+      } else if (!await _tryDeltaDownload(dest)) {
         await _downloadVerified(dest, paced: auto);
       }
       verified = true;

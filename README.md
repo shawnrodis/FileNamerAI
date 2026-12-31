@@ -75,7 +75,7 @@ request carries no file data.
 
 ## Updates
 
-Automatic by default: checks GitHub on opening, downloads and verifies a new version or same-version patch, and installs it without interrupting a rename. Check for updates / Reinstall in Settings run right away. A diagnostics log (on by default) records startup, renames, updates, and crashes; Copy log / Send log are in Settings, and nothing is sent unless you submit it. Latest is v1.4.13, patched 2026-12-30 for update-proof and Mac Application Support fixes. Full notes are on the [Releases page](https://github.com/shawnrodis/FileNamerAI/releases).
+Automatic by default: checks GitHub on opening, downloads and verifies a new version or same-version patch, and installs it without interrupting a rename. Check for updates / Reinstall in Settings run right away. A diagnostics log (on by default) records startup, renames, updates, and crashes; Copy log / Send log are in Settings, and nothing is sent unless you submit it. Latest is v1.4.13. Patched 2026-12-31: updates download a small delta against the cached previous installer/DMG when one matches, verified by hash with a full-download fallback, and CI builds use exact-key caches with a weekly cold build. Patched 2026-12-30 for update-proof and Mac Application Support fixes. Full notes are on the [Releases page](https://github.com/shawnrodis/FileNamerAI/releases).
 
 ## Known gaps
 
