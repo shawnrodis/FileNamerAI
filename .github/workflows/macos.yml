@@ -91,8 +91,8 @@ jobs:
       - name: Log cache state and start build clock
         run: |
           echo "BUILD_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
-          echo "ci-cache: event=${{ github.event_name }} rust_hit=${{ steps.cache-rust.outputs.cache-hit }} rust_key=${{ runner.os }}-${{ runner.arch }}-rust-stable-aarch64+x86_64-apple-darwin-${{ hashFiles('rust/Cargo.lock', '.github/workflows/macos.yml') }}"
-          echo "ci-cache: pub_hit=${{ steps.cache-pub.outputs.cache-hit }} pub_key=${{ runner.os }}-${{ runner.arch }}-flutter-stable-${{ hashFiles('pubspec.yaml', '.github/workflows/macos.yml') }}"
+          echo "ci-cache: event=${{ github.event_name }} rust_hit=${{ steps.cache-rust.outputs.cache-hit || 'miss' }} rust_key=${{ runner.os }}-${{ runner.arch }}-rust-stable-aarch64+x86_64-apple-darwin-${{ hashFiles('rust/Cargo.lock', '.github/workflows/macos.yml') }}"
+          echo "ci-cache: pub_hit=${{ steps.cache-pub.outputs.cache-hit || 'miss' }} pub_key=${{ runner.os }}-${{ runner.arch }}-flutter-stable-${{ hashFiles('pubspec.yaml', '.github/workflows/macos.yml') }}"
           flutter --version | head -1
           rustc --version
           xcodebuild -version | head -2
@@ -297,7 +297,7 @@ jobs:
           SHA=$(shasum -a 256 "$DMG" | cut -d' ' -f1)
           SIZE=$(stat -f%z "$DMG")
           ELAPSED=$(( $(date +%s) - BUILD_START_EPOCH ))
-          echo "ci-verify: version=$VERSION asset=$DMG bytes=$SIZE sha256=$SHA build_duration_s=$ELAPSED rust_cache_hit=${{ steps.cache-rust.outputs.cache-hit }} pub_cache_hit=${{ steps.cache-pub.outputs.cache-hit }}"
+          echo "ci-verify: version=$VERSION asset=$DMG bytes=$SIZE sha256=$SHA build_duration_s=$ELAPSED rust_cache_hit=${{ steps.cache-rust.outputs.cache-hit || 'miss' }} pub_cache_hit=${{ steps.cache-pub.outputs.cache-hit || 'miss' }}"
           # Delta manifest + delta against the currently
           # published DMG; the producer merges the Windows
           # entry already on the release.
